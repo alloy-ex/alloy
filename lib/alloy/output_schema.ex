@@ -15,7 +15,7 @@ defmodule Alloy.OutputSchema do
     also drop raw `extra_body` `output_config`, `text`, `response_format`, and
     Gemini schema/thinking containers). `:name` (default `"alloy_output"`) and
     `:strict` (default `true`) apply to OpenAI, xAI, and OpenAICompat and are
-    ignored on Anthropic, Gemini, and Codex. OpenAI/xAI strict mode requires
+    ignored on Anthropic and Gemini. OpenAI/xAI strict mode requires
     every property in `"required"` and `"additionalProperties" => false` on
     every object (pass `%{schema: schema, strict: false}` to opt out).
   - **Provider compatibility:** Gemini models prior to Gemini 3 and some

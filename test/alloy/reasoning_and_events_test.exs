@@ -1,16 +1,13 @@
 defmodule Alloy.ReasoningAndEventsTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
-
   alias Alloy.Agent.{Config, State}
   alias Alloy.Context.Compactor
   alias Alloy.Message
   alias Alloy.Provider
-  alias Alloy.Provider.{Anthropic, Codex, Error, Gemini, OpenAI, OpenAICompat, XAI}
+  alias Alloy.Provider.{Anthropic, Error, Gemini, OpenAI, OpenAICompat, XAI}
   alias Alloy.Provider.Test, as: TestProvider
   alias Alloy.Test.EchoTool
-  alias Alloy.Tool.Core.Bash
   alias Alloy.Tool.Inline
   alias Alloy.Usage
 
@@ -463,7 +460,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert body4["generationConfig"]["thinkingConfig"] == %{"thinkingBudget" => 2048}
     end
 
-    test "OpenAICompat sets reasoning_effort and Codex injects -c model_reasoning_effort" do
+    test "OpenAICompat sets reasoning_effort" do
       parent = self()
 
       plug = fn conn ->
@@ -513,92 +510,6 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert_received {:compat_body, cb2}
       assert cb2["reasoning_effort"] == "low"
-
-      # Codex injects -c model_reasoning_effort unless explicitly overridden in config_overrides
-      runner = fn _bin, args, _opts ->
-        send(parent, {:codex_args, args})
-        out_idx = Enum.find_index(args, &(&1 == "--output-last-message"))
-        out_path = Enum.at(args, out_idx + 1)
-
-        File.write!(
-          out_path,
-          Jason.encode!(%{stop_reason: "end_turn", text: "ok", tool_calls: []})
-        )
-
-        {"", 0}
-      end
-
-      assert {:ok, _} =
-               Codex.complete([Message.user("hi")], [], %{
-                 model: "gpt-5.4",
-                 reasoning: :high,
-                 command_runner: runner
-               })
-
-      assert_received {:codex_args, args1}
-      assert ~s(model_reasoning_effort="high") in args1
-
-      assert {:ok, _} =
-               Codex.complete([Message.user("hi")], [], %{
-                 model: "gpt-5.4",
-                 reasoning: :high,
-                 config_overrides: [~s(model_reasoning_effort="low")],
-                 command_runner: runner
-               })
-
-      assert_received {:codex_args, args2}
-      assert ~s(model_reasoning_effort="low") in args2
-      refute ~s(model_reasoning_effort="high") in args2
-
-      assert {:error, %Error{kind: :invalid_request}} =
-               Codex.complete([Message.user("hi")], [], %{
-                 model: "gpt-5.4",
-                 reasoning: :invalid,
-                 command_runner: runner
-               })
-
-      # Changing :reasoning on a persistent Codex session invalidates session_scope (starts fresh)
-      thread_runner = fn _bin, args, _opts ->
-        send(parent, {:codex_sess_args, args})
-        out_idx = Enum.find_index(args, &(&1 == "--output-last-message"))
-        out_path = Enum.at(args, out_idx + 1)
-
-        File.write!(
-          out_path,
-          Jason.encode!(%{stop_reason: "end_turn", text: "ok", tool_calls: []})
-        )
-
-        {Jason.encode!(%{"type" => "thread.started", "thread_id" => "thr_1"}) <> "\n", 0}
-      end
-
-      assert {:ok, r1} =
-               Codex.complete([Message.user("hi")], [], %{
-                 model: "gpt-5.4",
-                 reasoning: :high,
-                 persist_session: true,
-                 workdir: System.tmp_dir!(),
-                 command_runner: thread_runner
-               })
-
-      assert_received {:codex_sess_args, _}
-
-      assert {:ok, r2} =
-               Codex.complete(
-                 [Message.user("hi"), hd(r1.messages), Message.user("again")],
-                 [],
-                 %{
-                   model: "gpt-5.4",
-                   reasoning: :low,
-                   persist_session: true,
-                   workdir: System.tmp_dir!(),
-                   provider_state: r1.provider_state,
-                   command_runner: thread_runner
-                 }
-               )
-
-      assert_received {:codex_sess_args, sess_args2}
-      refute "resume" in sess_args2
-      assert r2.response_metadata.session.mode == :fresh
     end
 
     test "Compactor strips top-level and provider-level :reasoning on summary calls" do
@@ -933,7 +844,7 @@ defmodule Alloy.ReasoningAndEventsTest do
     end
   end
 
-  describe "turn lifecycle (:turn_start / :turn_end) and :tool_update + Core.Bash streaming" do
+  describe "turn lifecycle (:turn_start / :turn_end) and :tool_update streaming" do
     test "emits :turn_start and :turn_end with per-turn usage diff and nil stop_reason on halted turn" do
       parent = self()
 
@@ -1072,178 +983,6 @@ defmodule Alloy.ReasoningAndEventsTest do
              ] = tool_events
 
       assert s0 < s1 and s1 < s2 and s2 < s3
-    end
-
-    test "Core.Bash streams :tool_update on caller process and sends full pre-truncation bytes to :bash_on_output" do
-      caller = self()
-      raw_chunks_agent = start_supervised!({Agent, fn -> [] end})
-
-      # Print > 35KB using portable POSIX tools so Core.Bash's 8KB head + 20KB tail
-      # truncation activates, while :bash_on_output still receives every raw byte.
-      cmd = "head -c 40000 /dev/zero | tr '\\0' A"
-
-      {:ok, pid} =
-        TestProvider.start_link([
-          TestProvider.tool_use_response([
-            %{id: "bash_1", name: "bash", input: %{"command" => cmd}}
-          ]),
-          TestProvider.text_response("done")
-        ])
-
-      assert {:ok, result} =
-               Alloy.run("run bash",
-                 provider: {TestProvider, agent_pid: pid},
-                 tools: [Bash],
-                 context: %{
-                   bash_restricted: false,
-                   bash_on_output: fn chunk ->
-                     Agent.update(raw_chunks_agent, &[chunk | &1])
-                   end
-                 },
-                 on_event: fn ev -> send(caller, {:ev, {self(), ev}}) end
-               )
-
-      assert result.status == :completed
-      delivered = collect_pid_events()
-      assert Enum.all?(delivered, fn {p, _ev} -> p == caller end)
-
-      updates =
-        delivered
-        |> Enum.map(&elem(&1, 1))
-        |> Enum.filter(&(&1.event == :tool_update))
-
-      assert updates != []
-      assert Enum.all?(updates, &(&1.payload.name == "bash" and &1.payload.id == "bash_1"))
-
-      total_raw =
-        raw_chunks_agent
-        |> Agent.get(&Enum.reverse/1)
-        |> IO.iodata_to_binary()
-
-      assert byte_size(total_raw) == 40_000
-
-      # A raising :bash_on_output callback is rescued and logged once without failing bash.
-      log =
-        capture_log(fn ->
-          assert {:ok, out} =
-                   Bash.execute(
-                     %{"command" => "echo one; echo two"},
-                     %{
-                       bash_restricted: false,
-                       bash_on_output: fn _chunk -> raise "spill disk full" end
-                     }
-                   )
-
-          assert out =~ "one"
-          assert out =~ "two"
-        end)
-
-      assert log =~ ":bash_on_output callback failed"
-    end
-
-    test "Core.Bash preserves multibyte UTF-8 split across port chunks in :tool_update" do
-      caller = self()
-
-      # Write the 3-byte UTF-8 sequence for "€" (E2 82 AC) across separate writes.
-      cmd = "printf '\\342\\202'; sleep 0.05; printf '\\254'"
-
-      {:ok, pid} =
-        TestProvider.start_link([
-          TestProvider.tool_use_response([
-            %{id: "bash_utf8", name: "bash", input: %{"command" => cmd}}
-          ]),
-          TestProvider.text_response("done")
-        ])
-
-      assert {:ok, result} =
-               Alloy.run("utf8",
-                 provider: {TestProvider, agent_pid: pid},
-                 tools: [Bash],
-                 context: %{bash_restricted: false},
-                 on_event: fn ev -> send(caller, {:ev, ev}) end
-               )
-
-      assert result.status == :completed
-
-      updates_text =
-        collect_events()
-        |> Enum.filter(&(&1.event == :tool_update))
-        |> Enum.map_join("", & &1.payload.chunk)
-
-      assert updates_text == "€"
-    end
-
-    test "blocked :bash_on_output does not prevent shell cleanup on caller death or timeout" do
-      parent = self()
-      gate = make_ref()
-
-      # 1. Caller death while :bash_on_output is blocked kills the shell process promptly.
-      blocker =
-        spawn(fn ->
-          receive do
-            {:release, ^gate} -> :ok
-          end
-        end)
-
-      caller_pid =
-        spawn(fn ->
-          Bash.execute(
-            %{"command" => "echo $$; sleep 30", "timeout" => 30_000},
-            %{
-              bash_restricted: false,
-              bash_on_output: fn chunk ->
-                send(parent, {:bash_chunk, chunk})
-                ref = Process.monitor(blocker)
-
-                receive do
-                  {:DOWN, ^ref, :process, ^blocker, _} -> :ok
-                end
-              end
-            }
-          )
-        end)
-
-      assert_receive {:bash_chunk, pid_chunk}, 2_000
-      shell_pid = pid_chunk |> String.trim() |> String.to_integer()
-      Process.exit(caller_pid, :kill)
-
-      assert wait_until_dead(shell_pid, 1_500)
-      send(blocker, {:release, gate})
-
-      # 2. Timeout while :bash_on_output is blocked still terminates promptly.
-      blocker2 =
-        spawn(fn ->
-          receive do
-            :stop -> :ok
-          end
-        end)
-
-      started = System.monotonic_time(:millisecond)
-
-      assert {:error, msg} =
-               Bash.execute(
-                 %{"command" => "echo $$; sleep 30", "timeout" => 120},
-                 %{
-                   bash_restricted: false,
-                   bash_on_output: fn chunk ->
-                     send(parent, {:bash_timeout_chunk, chunk})
-                     ref = Process.monitor(blocker2)
-
-                     receive do
-                       {:DOWN, ^ref, :process, ^blocker2, _} -> :ok
-                     end
-                   end
-                 }
-               )
-
-      elapsed = System.monotonic_time(:millisecond) - started
-      assert msg =~ "timed out"
-      assert elapsed < 1_000
-
-      assert_receive {:bash_timeout_chunk, pid_chunk2}, 1_000
-      shell_pid2 = pid_chunk2 |> String.trim() |> String.to_integer()
-      assert wait_until_dead(shell_pid2, 1_500)
-      send(blocker2, :stop)
     end
 
     test "Executor enforces tool_timeout independently of slow :on_event callbacks and keeps mailbox clean on timeout/abort" do
@@ -1868,128 +1607,6 @@ defmodule Alloy.ReasoningAndEventsTest do
       Process.exit(child_pid, :kill)
     end
 
-    test "Core.Bash preserves exit status on slow :bash_on_output, bounds high-volume backpressure, and cleans up worker on crash" do
-      parent = self()
-
-      # 1. Slow :bash_on_output on a fast-exiting command must preserve exit status 0
-      #    and complete within the short flush grace window (not turn into a timeout).
-      started = System.monotonic_time(:millisecond)
-
-      assert {:ok, out} =
-               Bash.execute(
-                 %{"command" => "printf 'hello\\n'", "timeout" => 5_000},
-                 %{
-                   bash_restricted: false,
-                   bash_on_output: fn _chunk ->
-                     send(parent, {:slow_worker_pid, self()})
-                     Process.sleep(4_000)
-                   end
-                 }
-               )
-
-      elapsed = System.monotonic_time(:millisecond) - started
-      assert out =~ "hello"
-      assert out =~ "exit code: 0"
-      assert elapsed < 1_000
-
-      assert_receive {:slow_worker_pid, slow_worker}, 500
-      ref = Process.monitor(slow_worker)
-      assert_receive {:DOWN, ^ref, :process, ^slow_worker, _}, 500
-
-      # 2. High-volume output (~1 MiB) with a slow callback stays bounded under backpressure
-      #    and finishes cleanly without exhausting memory.
-      chunks_seen = :atomics.new(1, signed: false)
-      bytes_seen = :atomics.new(1, signed: false)
-
-      assert {:ok, big_out} =
-               Bash.execute(
-                 %{
-                   "command" => "head -c 1048576 /dev/zero | tr '\\0' A",
-                   "timeout" => 5_000
-                 },
-                 %{
-                   bash_restricted: false,
-                   bash_on_output: fn chunk ->
-                     :atomics.add(chunks_seen, 1, 1)
-                     :atomics.add(bytes_seen, 1, byte_size(chunk))
-                     Process.sleep(40)
-                   end
-                 }
-               )
-
-      assert big_out =~ "exit code: 0"
-      assert big_out =~ "bytes of output truncated"
-      assert :atomics.get(chunks_seen, 1) >= 1
-      assert :atomics.get(bytes_seen, 1) < 1_048_576
-
-      # 3. Direct Bash.execute with a raising :on_tool_update still tears down the
-      #    :bash_on_output worker (no orphaned worker left in output_worker_loop).
-      assert {:error, crash_msg} =
-               Bash.execute(
-                 %{
-                   "command" => "echo first; sleep 0.1; echo second; sleep 5",
-                   "timeout" => 5_000
-                 },
-                 %{
-                   bash_restricted: false,
-                   bash_on_output: fn _chunk ->
-                     send(parent, {:crash_worker_pid, self()})
-                     :ok
-                   end,
-                   on_tool_update: fn chunk ->
-                     if String.contains?(chunk, "second"), do: raise("direct_update_boom")
-                     :ok
-                   end
-                 }
-               )
-
-      assert crash_msg =~ "Executor crashed"
-      assert_receive {:crash_worker_pid, wpid}, 500
-      wref = Process.monitor(wpid)
-      assert_receive {:DOWN, ^wref, :process, ^wpid, _}, 500
-
-      # 4. Brutally killing run_port while :bash_on_output is blocked must still kill the
-      #    callback worker immediately via its owner-monitoring watcher.
-      blocker =
-        spawn(fn ->
-          receive do
-            :stop -> :ok
-          end
-        end)
-
-      bash_task =
-        Task.async(fn ->
-          Bash.execute(
-            %{"command" => "echo live; sleep 10", "timeout" => 5_000},
-            %{
-              bash_restricted: false,
-              on_tool_update: fn _chunk ->
-                send(parent, {:brutal_runner_pid, self()})
-                :ok
-              end,
-              bash_on_output: fn _chunk ->
-                send(parent, {:brutal_worker_pid, self()})
-                bref = Process.monitor(blocker)
-
-                receive do
-                  {:DOWN, ^bref, :process, ^blocker, _} -> :ok
-                end
-              end
-            }
-          )
-        end)
-
-      assert_receive {:brutal_runner_pid, runner_pid}, 1_000
-      assert_receive {:brutal_worker_pid, blocked_worker_pid}, 1_000
-      blocked_ref = Process.monitor(blocked_worker_pid)
-      Process.exit(runner_pid, :kill)
-
-      assert {:error, kill_msg} = Task.await(bash_task, 2_000)
-      assert kill_msg =~ "Executor crashed"
-      assert_receive {:DOWN, ^blocked_ref, :process, ^blocked_worker_pid, :killed}, 500
-      send(blocker, :stop)
-    end
-
     test "State.prepare(reasoning: ...) preserves provider_state and provider_response_metadata" do
       state =
         State.init(Config.from_opts(provider: {Anthropic, api_key: "sk-ant", reasoning: :high}))
@@ -2340,7 +1957,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert_received {:tel_text_delta, %{event: :text_delta, turn: 1}}
     end
 
-    test "late call_id resolution, interleaved buffered order, Chat Completions prefix preservation, and Bash worker exit diagnostics" do
+    test "late call_id resolution, interleaved buffered order, and Chat Completions prefix preservation" do
       parent = self()
 
       # 1. OpenAI Responses: output_item.added without call_id buffers until response.completed
@@ -2533,55 +2150,6 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert Enum.all?(pref_deltas, &(&1.id == "call_pref" and &1.name == "echo"))
       assert Enum.map_join(pref_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      # 3. Bash: callback worker exiting via throw logs a sanitized exit reason (never leaking
-      #    raw thrown payloads via BEAM crash reports) while the command completes cleanly.
-      secret_sentinel = "sk-fake-secret-for-bash-throw-test"
-
-      log =
-        capture_log(fn ->
-          assert {:ok, out} =
-                   Bash.execute(
-                     %{"command" => "seq 1 200", "timeout" => 5_000},
-                     %{
-                       bash_restricted: false,
-                       bash_on_output: fn _chunk ->
-                         throw({:abort_callback, secret_sentinel})
-                       end
-                     }
-                   )
-
-          assert out =~ "exit code: 0"
-        end)
-
-      assert log =~ "callback worker exited"
-      refute log =~ "backpressure queue limit reached"
-      refute log =~ secret_sentinel
-
-      # 4. Bash: callback worker exiting during post-exit flush also logs sanitized exit without
-      #    leaking raw thrown payloads while preserving exit code 0.
-      flush_secret = "sk-fake-secret-for-flush-throw-test"
-
-      flush_log =
-        capture_log(fn ->
-          assert {:ok, flush_out} =
-                   Bash.execute(
-                     %{"command" => "printf x", "timeout" => 5_000},
-                     %{
-                       bash_restricted: false,
-                       bash_on_output: fn _chunk ->
-                         Process.sleep(30)
-                         throw({:flush_boom, flush_secret})
-                       end
-                     }
-                   )
-
-          assert flush_out =~ "x"
-          assert flush_out =~ "exit code: 0"
-        end)
-
-      assert flush_log =~ "callback worker exited"
-      refute flush_log =~ flush_secret
     end
 
     test "whole-item Responses tool call args, sticky rejected header, provider-level on_event telemetry, and atom-key Gemini extra_body" do
@@ -2859,43 +2427,7 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert Enum.map_join(idx_deltas, & &1.arguments_delta) == "{\"x\":1}"
 
-      # 6. Bash: caller cancellation during post-exit flush still kills surviving background
-      #    descendants in the shell process group.
-      flush_blocker =
-        spawn(fn ->
-          receive do
-            :stop -> :ok
-          end
-        end)
-
-      caller_pid =
-        spawn(fn ->
-          Bash.execute(
-            %{"command" => "sleep 30 </dev/null >/dev/null 2>&1 & echo $!", "timeout" => 5_000},
-            %{
-              bash_restricted: false,
-              bash_on_output: fn chunk ->
-                send(parent, {:flush_cancel_chunk, chunk})
-                bref = Process.monitor(flush_blocker)
-
-                receive do
-                  {:DOWN, ^bref, :process, ^flush_blocker, _} -> :ok
-                end
-              end
-            }
-          )
-        end)
-
-      assert_receive {:flush_cancel_chunk, bg_pid_chunk}, 1_000
-      bg_pid = bg_pid_chunk |> String.trim() |> String.to_integer()
-      # Give the top-level shell a moment to exit so run_port enters flush_output_worker/3.
-      Process.sleep(40)
-      Process.exit(caller_pid, :kill)
-
-      assert wait_until_dead(bg_pid, 1_500)
-      send(flush_blocker, :stop)
-
-      # 7. OpenAI/xAI malformed terminal response.completed whole-item function_call arguments
+      # 6. OpenAI/xAI malformed terminal response.completed whole-item function_call arguments
       #    must NOT emit :tool_call_delta and must still retry on :malformed_reply.
       mal_term_attempts = :atomics.new(1, signed: false)
 
@@ -2968,7 +2500,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert :atomics.get(mal_term_attempts, 1) == 2
       refute Enum.any?(drain_tagged(:mal_term_ev), &(&1.event == :tool_call_delta))
 
-      # 8. Refusal when :on_error middleware raises still preserves accounted stop_reason and usage in :turn_end.
+      # 7. Refusal when :on_error middleware raises still preserves accounted stop_reason and usage in :turn_end.
       {:ok, ref_pid} =
         TestProvider.start_link([
           {:ok,
@@ -3002,7 +2534,7 @@ defmodule Alloy.ReasoningAndEventsTest do
                }
              ] = ref_turn_ends
 
-      # 9. OpenAI/xAI invalid non-string whole-item arguments (nil, [], 42) suppress
+      # 8. OpenAI/xAI invalid non-string whole-item arguments (nil, [], 42) suppress
       #    :tool_call_delta and preserve both retry and fallback eligibility.
       for bad_args <- [nil, [], 42] do
         attempts = :atomics.new(1, signed: false)
@@ -3123,7 +2655,7 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       refute Enum.any?(drain_tagged(:fb_bad_ev), &(&1.event == :tool_call_delta))
 
-      # 10. OpenAI/xAI map-typed arguments (both output_item.done and terminal-only response.completed)
+      # 9. OpenAI/xAI map-typed arguments (both output_item.done and terminal-only response.completed)
       #     are JSON-encoded into :tool_call_delta.
       for include_done? <- [true, false] do
         item = %{
@@ -3182,7 +2714,7 @@ defmodule Alloy.ReasoningAndEventsTest do
         assert Jason.decode!(Enum.map_join(map_deltas, & &1.arguments_delta)) == %{"x" => 1}
       end
 
-      # 11. Throwing from :turn_start still attempts paired :turn_end (status: :error) before propagating.
+      # 10. Throwing from :turn_start still attempts paired :turn_end (status: :error) before propagating.
       {:ok, ts_pid} = TestProvider.start_link([TestProvider.text_response("never")])
 
       assert catch_throw(
@@ -5023,26 +4555,6 @@ defmodule Alloy.ReasoningAndEventsTest do
                  %{api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: bad_plug]},
                  fn _ -> :ok end
                )
-    end
-  end
-
-  defp wait_until_dead(os_pid, timeout_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_until_dead(os_pid, deadline)
-  end
-
-  defp do_wait_until_dead(os_pid, deadline) do
-    case System.cmd("kill", ["-0", Integer.to_string(os_pid)], stderr_to_stdout: true) do
-      {_, 0} ->
-        if System.monotonic_time(:millisecond) >= deadline do
-          false
-        else
-          Process.sleep(25)
-          do_wait_until_dead(os_pid, deadline)
-        end
-
-      _ ->
-        true
     end
   end
 

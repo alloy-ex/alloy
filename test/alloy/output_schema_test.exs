@@ -4,7 +4,7 @@ defmodule Alloy.OutputSchemaTest do
   alias Alloy.Agent.{Config, State, Turn}
   alias Alloy.Context.Compactor
   alias Alloy.{Message, OutputSchema, Result}
-  alias Alloy.Provider.{Anthropic, Codex, CodexSession, Error, Gemini, OpenAI, OpenAICompat, XAI}
+  alias Alloy.Provider.{Anthropic, Error, Gemini, OpenAI, OpenAICompat, XAI}
 
   @answer_schema %{
     type: "object",
@@ -870,37 +870,6 @@ defmodule Alloy.OutputSchemaTest do
       assert_received {:raw_gemini, raw_gemini}
       assert length(Regex.scan(~r/"maxOutputTokens":/, raw_gemini)) == 1
       assert Jason.decode!(raw_gemini)["generationConfig"]["maxOutputTokens"] == 512
-    end
-
-    test "Codex embeds output_schema rules into its prompt" do
-      test_pid = self()
-
-      runner = fn _bin, args, _opts ->
-        out_idx = Enum.find_index(args, &(&1 == "--output-last-message"))
-        out_path = Enum.at(args, out_idx + 1)
-        prompt = List.last(args)
-        send(test_pid, {:codex_prompt, prompt})
-
-        reply =
-          Jason.encode!(%{
-            stop_reason: "end_turn",
-            text: ~s({"answer":"codex","confidence":1}),
-            tool_calls: []
-          })
-
-        File.write!(out_path, reply)
-        {"", 0}
-      end
-
-      assert {:ok, %Result{output: %{"answer" => "codex", "confidence" => 1}}} =
-               Alloy.run("answer",
-                 provider: {Codex, model: "gpt-5.4", command_runner: runner},
-                 output_schema: @answer_schema
-               )
-
-      assert_received {:codex_prompt, prompt}
-      assert prompt =~ "conforming strictly to this JSON Schema"
-      assert prompt =~ ~s("answer")
     end
   end
 
@@ -2261,53 +2230,6 @@ defmodule Alloy.OutputSchemaTest do
                  provider: {Alloy.Provider.Test, agent_pid: pid},
                  middleware: [HaltAfterCompletion],
                  output_schema: @answer_schema
-               )
-    end
-
-    test "Codex omits :output_schema from session scope when nil so 0.13 persisted sessions resume" do
-      workdir = System.tmp_dir!()
-
-      runner = fn _bin, args, _opts ->
-        out_idx = Enum.find_index(args, &(&1 == "--output-last-message"))
-        out_path = Enum.at(args, out_idx + 1)
-
-        File.write!(
-          out_path,
-          Jason.encode!(%{stop_reason: "end_turn", text: "ok", tool_calls: []})
-        )
-
-        {~s({"type":"thread.started","thread_id":"thread-legacy"}\n), 0}
-      end
-
-      legacy_scope = %{
-        home: System.get_env("CODEX_HOME") || Path.expand("~/.codex"),
-        workdir: workdir,
-        model: "gpt-5.4",
-        system_prompt: nil,
-        overrides: [],
-        executable: "codex",
-        generation: nil,
-        tools: []
-      }
-
-      legacy_state =
-        CodexSession.remember(
-          [%{"role" => "user", "content" => "hi"}, %{"role" => "assistant", "content" => "hey"}],
-          legacy_scope,
-          "thread-legacy"
-        )
-
-      assert {:ok, %{response_metadata: %{session: %{mode: :resumed}}}} =
-               Codex.complete(
-                 [Message.user("hi"), Message.assistant("hey"), Message.user("next")],
-                 [],
-                 %{
-                   model: "gpt-5.4",
-                   persist_session: true,
-                   workdir: workdir,
-                   provider_state: legacy_state,
-                   command_runner: runner
-                 }
                )
     end
   end

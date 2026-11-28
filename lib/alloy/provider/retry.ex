@@ -247,7 +247,7 @@ defmodule Alloy.Provider.Retry do
     {:ok, response, chunks_emitted?}
   end
 
-  # Preserve explicit :cancelled errors (e.g. Codex resume rotation guidance)
+  # Preserve explicit :cancelled errors (e.g. custom provider cancellation guidance)
   # even when chunks were emitted; convert non-cancelled errors after cancel.
   defp classify_attempt_outcome(
          {:error, %Error{kind: :cancelled}} = error,

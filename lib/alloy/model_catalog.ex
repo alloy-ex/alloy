@@ -3,10 +3,10 @@ defmodule Alloy.ModelCatalog do
   Behaviour for pluggable model-metadata catalogs.
 
   Alloy requires only one fact about a model for context budgeting: its context
-  window (`c:context_window/1`). The built-in catalog (`Alloy.ModelMetadata`)
-  ships a hand-curated set of entries for native-provider families — enough to
-  work out of the box, while letting you swap in your own source of truth via
-  `:model_catalog`.
+  window (`c:context_window/1`). The minimal default catalog
+  (`Alloy.ModelMetadata`) falls back to `200_000` tokens for all models; swap
+  in your own catalog via `:model_catalog` (for example backed by `llm_db`) or
+  per-run overrides via `:model_metadata_overrides` for model-specific budgets.
 
   Catalogs may also implement optional callbacks for maximum output tokens
   (`c:max_output_tokens/1`), model capabilities (`c:capabilities/1`), and

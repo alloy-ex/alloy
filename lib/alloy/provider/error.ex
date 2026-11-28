@@ -30,11 +30,11 @@ defmodule Alloy.Provider.Error do
       non-object top-level responses, malformed choices/candidates/blocks,
       missing required tool-call `id`/`name`, or mismatched SSE event deltas),
       `:quota` (billing or spend limit), `:auth`, `:invalid_request`,
-      `:session_uncertain` (a persisted CLI turn may have been recorded),
+      `:session_uncertain` (a persisted custom-provider turn may have been recorded),
       `:shutdown` (interrupted by supervisor shutdown; skips retries and
-      fallbacks — on a resumed Codex session, also rotate `:session_generation`),
+      fallbacks),
       `:cancelled` (interrupted cooperatively via `Alloy.Cancel`; skips retries
-      and fallbacks — on a resumed Codex session, also rotate `:session_generation`),
+      and fallbacks),
       `:unknown`
   """
 

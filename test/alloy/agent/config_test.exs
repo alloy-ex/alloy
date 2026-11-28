@@ -6,14 +6,8 @@ defmodule Alloy.Agent.ConfigTest do
   alias Alloy.ModelMetadata
 
   describe "max_tokens" do
-    test "defaults to the provider model context window when known" do
+    test "falls back to the default context window when no catalog entry or override matches" do
       config = Config.from_opts(provider: {Alloy.Provider.OpenAI, [model: "gpt-5.4"]})
-
-      assert config.max_tokens == ModelMetadata.context_window("gpt-5.4")
-    end
-
-    test "falls back to the default context window for unknown models" do
-      config = Config.from_opts(provider: {Alloy.Provider.OpenAI, [model: "acme-reasoner"]})
 
       assert config.max_tokens == ModelMetadata.default_context_window()
     end
@@ -31,7 +25,7 @@ defmodule Alloy.Agent.ConfigTest do
     test "uses model metadata overrides when deriving max_tokens" do
       config =
         Config.from_opts(
-          provider: {Alloy.Provider.OpenAI, [model: "gpt-5.4-2026-03-05"]},
+          provider: {Alloy.Provider.OpenAI, [model: "gpt-5.4"]},
           model_metadata_overrides: %{"gpt-5.4" => 900_000}
         )
 
@@ -57,38 +51,6 @@ defmodule Alloy.Agent.ConfigTest do
       assert_raise ArgumentError, ~r/unknown options \[:tols\]/, fn ->
         Config.from_opts(provider: {Alloy.Provider.Test, []}, tols: [])
       end
-    end
-
-    test "the removed :max_budget_cents points at the budget middleware" do
-      assert_raise ArgumentError, ~r/:max_budget_cents was removed.*:before_completion/s, fn ->
-        Config.from_opts(provider: {Alloy.Provider.Test, []}, max_budget_cents: 50)
-      end
-    end
-
-    test "removed provider options raise at startup, for fallbacks too" do
-      assert_raise ArgumentError, ~r/:extended_thinking was removed/, fn ->
-        Config.from_opts(
-          provider: {Alloy.Provider.Anthropic, extended_thinking: [budget_tokens: 1]}
-        )
-      end
-
-      assert_raise ArgumentError, ~r/:auth_path was removed/, fn ->
-        Config.from_opts(
-          provider: {Alloy.Provider.Test, []},
-          fallback_providers: [{Alloy.Provider.Codex, model: "m", auth_path: "/tmp/auth.json"}]
-        )
-      end
-
-      assert_raise ArgumentError, ~r/:extended_thinking was removed/, fn ->
-        [provider: {Alloy.Provider.Test, []}]
-        |> Config.from_opts()
-        |> Config.with_provider({Alloy.Provider.Anthropic, extended_thinking: [budget_tokens: 1]})
-      end
-    end
-
-    test "a custom provider may use an option name a built-in one removed" do
-      config = Config.from_opts(provider: {Alloy.Provider.Test, auth_path: "/etc/sa.json"})
-      assert config.provider_config.auth_path == "/etc/sa.json"
     end
 
     test "agent-server options point at alloy_agent" do
@@ -143,22 +105,6 @@ defmodule Alloy.Agent.ConfigTest do
         |> Config.with_provider({Alloy.Provider.OpenAI, model: "acme-reasoner"})
 
       assert explicit.max_tokens == 123_456
-    end
-  end
-
-  describe "memory option" do
-    test "is shorthand for adding the memory tool" do
-      config =
-        Config.from_opts(
-          provider: {Alloy.Provider.Test, []},
-          memory: {Alloy.Test.MemoryStore, self()},
-          tools: [Alloy.Test.EchoTool]
-        )
-
-      assert [Alloy.Test.EchoTool, %Alloy.Tool.Inline{name: "memory", concurrent?: false} = tool] =
-               config.tools
-
-      assert tool.native_types == %{anthropic: "memory_20250818"}
     end
   end
 

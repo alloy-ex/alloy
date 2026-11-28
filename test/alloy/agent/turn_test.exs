@@ -310,7 +310,7 @@ defmodule Alloy.Agent.TurnTest do
     end
   end
 
-  describe "run_loop/1 with a tool named memory and no :memory store" do
+  describe "run_loop/1 with a custom tool named memory" do
     test "runs the user's own memory tool" do
       memory_tool =
         Alloy.Tool.inline(

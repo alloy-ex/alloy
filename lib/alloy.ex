@@ -15,17 +15,17 @@ defmodule Alloy do
 
   ## With Tools
 
-      {:ok, result} = Alloy.run("Read mix.exs and tell me the version",
+      {:ok, result} = Alloy.run("Look up the weather in Sydney",
         provider: {Alloy.Provider.Anthropic, api_key: "sk-ant-..."},
-        tools: [Alloy.Tool.Core.Read],
+        tools: [MyApp.Tools.Weather],
         max_turns: 10
       )
 
   ## Continuing a Conversation
 
-      {:ok, result} = Alloy.run("Now edit that file",
+      {:ok, result} = Alloy.run("Compare that with Melbourne",
         provider: {Alloy.Provider.OpenAI, api_key: "sk-..."},
-        tools: [Alloy.Tool.Core.Read, Alloy.Tool.Core.Edit],
+        tools: [MyApp.Tools.Weather],
         messages: previous_result.messages
       )
 
@@ -44,22 +44,21 @@ defmodule Alloy do
   - `:system_prompt` - system prompt string (default: `nil`)
   - `:messages` - existing conversation history (default: `[]`)
   - `:max_turns` - maximum agent loop iterations (default: `25`)
-  - `:max_tokens` - context window budget for compaction (default: provider model window when known, otherwise `200_000`)
+  - `:max_tokens` - context window budget for compaction (default: `:model_metadata_overrides` or `:model_catalog` lookup, otherwise `200_000`)
   - `:max_retries` - maximum retries on transient provider errors (default: `3`)
   - `:retry_backoff_ms` - base exponential backoff in milliseconds before jitter (default: `1_000`)
-  - `:timeout_ms` - run deadline in milliseconds, or `:infinity` to disable the run-level deadline (per-tool `:tool_timeout` still applies, and HTTP requests default to `receive_timeout: :infinity` unless overridden in `req_options`). When set to a positive integer, bounds HTTP/SSE requests, retries, tool execution, and starting new turns (already-finished answers are not discarded). Retries stop 5 seconds before `:timeout_ms`; non-streaming requests reserve that 5-second headroom in `receive_timeout` once `:timeout_ms > 8_000` (3-second floor clamped to remaining budget), while streaming requests receive the full remaining run budget up to `:timeout_ms`. Hosts wrapping a run in `Task.await/2` should add buffer above `:timeout_ms` for worker/subprocess teardown (default: `120_000`)
+  - `:timeout_ms` - run deadline in milliseconds, or `:infinity` to disable the run-level deadline (per-tool `:tool_timeout` still applies, and HTTP requests default to `receive_timeout: :infinity` unless overridden in `req_options`). When set to a positive integer, bounds HTTP/SSE requests, retries, tool execution, and starting new turns (already-finished answers are not discarded). Retries stop 5 seconds before `:timeout_ms`; non-streaming requests reserve that 5-second headroom in `receive_timeout` once `:timeout_ms > 8_000` (3-second floor clamped to remaining budget), while streaming requests receive the full remaining run budget up to `:timeout_ms`. Hosts wrapping a run in `Task.await/2` should add buffer above `:timeout_ms` for worker teardown (default: `120_000`)
   - `:tool_timeout` - per-tool execution timeout in milliseconds, further bounded by the remaining `:timeout_ms` run budget (default: `120_000`)
   - `:compaction` - grouped compaction settings like `reserve_tokens`, `keep_recent_tokens`, and `fallback`, or `false` to disable (default: derived from `:max_tokens`)
   - `:on_compaction` - optional 2-arity callback `(messages_to_summarize, state -> any())` invoked before summary compaction (default: `nil`)
   - `:middleware` - list of `Alloy.Middleware` modules (default: `[]`)
   - `:fallback_providers` - ordered list of fallback `module` or `{module, config}` providers tried when the primary fails before emitting output. During `stream/3`, a fallback provider that does not implement `stream/4` falls back to `complete/3` without emitting `on_chunk` or `:text_delta` callbacks; the full reply is still returned in `result.text` and `result.messages` (default: `[]`)
-  - `:memory` - `{store_module, store}` shorthand for adding `Alloy.Memory.tool/1` to `:tools` (default: `nil`)
   - `:tool_validation` - `:required` for object/required-key checks (default), or `:schema` for optional JSON Schema validation (accepts only local `#`-prefixed `$ref`s — rejecting external and absolute self-references — verified against `ex_json_schema` `0.11.x` so the remote schema resolver is never invoked; invalid tool schemas fail fast by raising `ArgumentError` / `InvalidSchemaError` / `Jason.EncodeError` during turn-0 preflight on all configured tools before `:before_completion` middleware runs, and whenever middleware changes tools)
   - `:tool_concurrency` - positive integer limiting parallel tool execution (default: scheduler count). Passing `tool_concurrency: 1` explicitly runs each tool call as its own singleton batch so `:tool_start` and `:tool_end` events alternate per call
   - `:stop_after_tool` - complete successfully after this tool succeeds; settle the whole round and return its output (default: `nil`)
-  - `:output_schema` - portable JSON Schema map (or `%{name: ..., schema: ..., strict: ...}`) for structured outputs across Anthropic, OpenAI, xAI, OpenAICompat, Gemini, and Codex. Decodes and validates the final assistant response into `result.output` before `:after_completion`, failing terminally with `result.metadata.run.output_error` on invalid/truncated/refused/non-conforming output. See `Alloy.OutputSchema` for full provider, validation-tier, and failure semantics (default: `nil`)
-  - `:reasoning` - portable reasoning effort (`nil | :off | :low | :medium | :high | :xhigh | %{effort: ..., display: :summarized | :omitted}`), translated across Anthropic (`:off` sends `thinking: %{type: "disabled"}`), OpenAI, xAI, Gemini (Gemini 3 `thinkingLevel` for `:low..:xhigh` and `thinkingBudget: 0` for `:off`; Gemini 2.5 models use `thinkingBudget` via `:generation_config` instead), OpenAICompat, and Codex, forwarded to fallback providers (unless overridden per provider — note that individual models accept different effort subsets, so override per fallback when mixing models with different reasoning capabilities), updatable via `Alloy.Agent.State.prepare/2` (which overrides the primary provider's `:reasoning`, while fallbacks with an explicit per-provider `:reasoning` keep their own), and stripped on compaction summaries (default: `nil`)
-  - `:cancel_token` - optional `Alloy.Cancel.t()` token for cooperative cancellation. Calling `Alloy.Cancel.cancel/1` stops in-flight HTTP/SSE requests, retry backoff sleeps, Codex subprocesses, compaction summaries, and tool workers promptly, emits matching synthetic error `tool_result` blocks for unstarted/aborted tool calls so `Alloy.Transcript.validate/1` remains `:ok`, and returns `{:error, %Alloy.Result{status: :cancelled, error: :cancelled}}` (default: `nil`)
+  - `:output_schema` - portable JSON Schema map (or `%{name: ..., schema: ..., strict: ...}`) for structured outputs across Anthropic, OpenAI, xAI, OpenAICompat, and Gemini. Decodes and validates the final assistant response into `result.output` before `:after_completion`, failing terminally with `result.metadata.run.output_error` on invalid/truncated/refused/non-conforming output. See `Alloy.OutputSchema` for full provider, validation-tier, and failure semantics (default: `nil`)
+  - `:reasoning` - portable reasoning effort (`nil | :off | :low | :medium | :high | :xhigh | %{effort: ..., display: :summarized | :omitted}`), translated across Anthropic (`:off` sends `thinking: %{type: "disabled"}`), OpenAI, xAI, Gemini (Gemini 3 `thinkingLevel` for `:low..:xhigh` and `thinkingBudget: 0` for `:off`; Gemini 2.5 models use `thinkingBudget` via `:generation_config` instead), and OpenAICompat, forwarded to fallback providers (unless overridden per provider — note that individual models accept different effort subsets, so override per fallback when mixing models with different reasoning capabilities), updatable via `Alloy.Agent.State.prepare/2` (which overrides the primary provider's `:reasoning`, while fallbacks with an explicit per-provider `:reasoning` keep their own), and stripped on compaction summaries (default: `nil`)
+  - `:cancel_token` - optional `Alloy.Cancel.t()` token for cooperative cancellation. Calling `Alloy.Cancel.cancel/1` stops in-flight HTTP/SSE requests, retry backoff sleeps, compaction summaries, and tool workers promptly, emits matching synthetic error `tool_result` blocks for unstarted/aborted tool calls so `Alloy.Transcript.validate/1` remains `:ok`, and returns `{:error, %Alloy.Result{status: :cancelled, error: :cancelled}}` (default: `nil`)
   - `:steering` - optional 1-arity callback `(Alloy.Agent.State.t() -> [Alloy.Message.t()])` polled after each completed tool batch. Returning a non-empty list of messages skips remaining unstarted tool batches with `"Skipped due to steering message."` error `tool_result` blocks, appends the steering messages, and starts the next turn immediately (default: `nil`)
   - `:follow_up` - optional 1-arity callback `(Alloy.Agent.State.t() -> [Alloy.Message.t()])` polled right before normal `:end_turn` completion. Returning a non-empty list of messages appends them and continues the loop, bounded by `:max_turns`, `:timeout_ms`, and `:cancel_token` (default: `nil`)
   - `:working_directory` - base path for file tools (default: `"."`)
@@ -126,7 +125,7 @@ defmodule Alloy do
   `:tool_update`, `:tool_end`) but no streaming model deltas.
 
   Built-in HTTP/SSE providers (when `:timeout_ms` is finite or `:cancel_token`
-  is set), Codex, and tool execution require the `:alloy` application (and its
+  is set) and tool execution require the `:alloy` application (and its
   `Alloy.TaskSupervisor`) to be started.
 
   Returns `{:ok, result}` on completion or `{:error, result}` on failure.

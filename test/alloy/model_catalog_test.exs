@@ -357,8 +357,8 @@ defmodule Alloy.ModelCatalogTest do
   end
 
   describe "Alloy.ModelMetadata as the default Alloy.ModelCatalog" do
-    test "context_window/1 matches catalog entries" do
-      assert Alloy.ModelMetadata.context_window("gpt-5") == 272_000
+    test "context_window/1 returns nil for all models" do
+      assert Alloy.ModelMetadata.context_window("gpt-5") == nil
       assert Alloy.ModelMetadata.context_window("totally-unknown") == nil
     end
 
@@ -366,9 +366,9 @@ defmodule Alloy.ModelCatalogTest do
       assert Alloy.ModelMetadata.override_window("gpt-5", %{}) == nil
       assert Alloy.ModelMetadata.override_window("gpt-5", %{"gpt-5" => 123_456}) == 123_456
 
-      # Overrides reuse built-in suffix patterns for known families
-      assert Alloy.ModelMetadata.override_window("gpt-5-2026-01-01", %{"gpt-5" => 123_456}) ==
-               123_456
+      assert Alloy.ModelMetadata.override_window("gpt-5-2026-01-01", %{
+               "gpt-5" => %{limit: 123_456, suffix_patterns: ["", ~r/^-\d{4}-\d{2}-\d{2}$/]}
+             }) == 123_456
     end
   end
 
@@ -376,12 +376,13 @@ defmodule Alloy.ModelCatalogTest do
     test "defaults to Alloy.ModelMetadata" do
       info = Alloy.ModelCatalog.info("claude-sonnet-4-6")
 
-      assert info.model == "claude-sonnet-4-6"
-      assert info.context_window == 1_000_000
-      assert info.max_output_tokens == 128_000
-      assert info.capabilities.reasoning? == true
-      assert info.capabilities.documents? == true
-      assert info.pricing.input_per_million == 3.0
+      assert info == %{
+               model: "claude-sonnet-4-6",
+               context_window: nil,
+               max_output_tokens: nil,
+               capabilities: nil,
+               pricing: nil
+             }
     end
 
     test "returns nil for unimplemented optional callbacks on minimal catalogs" do

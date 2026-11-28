@@ -2,7 +2,7 @@
 
 ```elixir
 Mix.install([
-  {:alloy, "~> 0.16"},
+  {:alloy, "~> 0.17"},
   {:kino, "~> 0.14"}
 ])
 ```
@@ -45,10 +45,40 @@ The result also carries usage and per-call metadata:
 
 ## 2. Give it a tool
 
-Built-in tools cover files and shell. `Alloy.Tool.Core.Read` is safe to try
-from a notebook against a temporary file:
+Define a module implementing `Alloy.Tool` (using `Alloy.Tool.resolve_path/2`
+to enforce `:allowed_paths`) and run it against a temporary file:
 
 ```elixir
+defmodule ReadNoteTool do
+  @behaviour Alloy.Tool
+
+  @impl true
+  def name, do: "read_file"
+
+  @impl true
+  def description, do: "Read a UTF-8 text file"
+
+  @impl true
+  def input_schema do
+    %{
+      type: "object",
+      properties: %{file_path: %{type: "string"}},
+      required: ["file_path"],
+      additionalProperties: false
+    }
+  end
+
+  @impl true
+  def execute(%{"file_path" => path}, context) do
+    with {:ok, resolved} <- Alloy.Tool.resolve_path(path, context),
+         {:ok, content} <- File.read(resolved) do
+      {:ok, content}
+    else
+      {:error, reason} -> {:error, "Could not read file: #{inspect(reason)}"}
+    end
+  end
+end
+
 sample_dir =
   Path.join(
     System.tmp_dir!(),
@@ -70,7 +100,7 @@ result =
       Alloy.run(
         "Read notes.txt in the working directory and summarize it in five words",
         provider: provider,
-        tools: [Alloy.Tool.Core.Read],
+        tools: [ReadNoteTool],
         working_directory: sample_dir,
         context: %{allowed_paths: [sample_dir]}
       )

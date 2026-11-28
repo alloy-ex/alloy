@@ -42,17 +42,16 @@ defmodule Alloy.Tool do
 
   ## Path Security
 
-  Set `:allowed_paths` in the agent context to restrict file access:
+  Set `:allowed_paths` in the agent context when building custom file tools:
 
       Alloy.run("Read the config",
         context: %{allowed_paths: ["/home/user/project"]},
-        tools: [Alloy.Tool.Core.Read]
+        tools: [MyApp.Tools.ReadFile]
       )
 
   When configured, `resolve_path/2` follows symlinks and returns
   `{:error, reason}` for paths whose real location is outside the allowed
-  directories. The built-in read, write and edit tools use it; it does
-  not restrict the bash tool.
+  directories.
 
   ## Example
 

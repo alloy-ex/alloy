@@ -547,7 +547,20 @@ defmodule Alloy.Tool.ExecutorTest do
     test "reading a non-UTF-8 text file does not poison the transcript", %{tmp_dir: tmp_dir} do
       path = Path.join(tmp_dir, "latin1.txt")
       File.write!(path, <<"caf", 0xE9, "\n">>)
-      state = build_state([Alloy.Tool.Core.Read])
+
+      read_tool =
+        Alloy.Tool.inline(
+          name: "read",
+          description: "Read file",
+          input_schema: %{
+            type: "object",
+            properties: %{file_path: %{type: "string"}},
+            required: ["file_path"]
+          },
+          execute: fn %{"file_path" => p}, _ctx -> File.read(p) end
+        )
+
+      state = build_state([read_tool])
       call = %{id: "c_read", name: "read", type: "tool_use", input: %{"file_path" => path}}
 
       assert %Message{content: [block]} = Executor.execute_all([call], state.tool_fns, state)

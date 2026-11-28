@@ -222,8 +222,6 @@ defmodule Alloy.Provider.Anthropic do
   # --- Request Building ---
 
   defp build_request_body(messages, tool_defs, config) do
-    reject_extended_thinking!(config)
-
     with {:ok, cache_control} <- normalize_cache(config),
          {:ok, reasoning} <- Provider.normalize_reasoning(Map.get(config, :reasoning)) do
       body = %{
@@ -365,15 +363,6 @@ defmodule Alloy.Provider.Anthropic do
         })
     end
   end
-
-  # Ignoring the removed option would silently turn thinking off.
-  defp reject_extended_thinking!(%{extended_thinking: _opts}) do
-    raise ArgumentError,
-          ":extended_thinking was removed in Alloy 0.13. Configure thinking through " <>
-            ":extra_body, for example extra_body: %{\"thinking\" => %{\"type\" => \"adaptive\"}}"
-  end
-
-  defp reject_extended_thinking!(_config), do: :ok
 
   defp code_execution_tools(%{code_execution: true}),
     do: [%{"type" => @code_execution_tool_type, "name" => "code_execution"}]

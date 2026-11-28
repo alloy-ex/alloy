@@ -39,26 +39,10 @@ defmodule Alloy.Agent.Config do
     :code_execution,
     :model_metadata_overrides,
     :model_catalog,
-    :until_tool,
-    :memory
+    :until_tool
   ]
 
   @runtime_options [:pubsub, :subscribe, :max_pending, :on_shutdown]
-
-  # Built-in provider options removed in 0.13, checked for the primary and
-  # every fallback provider at startup: a fallback is first used during an
-  # outage, which is the wrong moment to find a config error. Keyed by the
-  # provider that had the option, since a custom provider may use the name.
-  @removed_provider_options %{
-    Alloy.Provider.Anthropic =>
-      {:extended_thinking,
-       ":extended_thinking was removed in Alloy 0.13; configure thinking through " <>
-         ~s(:extra_body, for example %{"thinking" => %{"type" => "adaptive"}})},
-    Alloy.Provider.Codex =>
-      {:auth_path,
-       ":auth_path was removed in Alloy 0.13; set :codex_home to the directory " <>
-         "holding auth.json"}
-  }
 
   # The summary prompts are optional because a bare `%Config{}` omits them;
   # `from_opts/1` always fills them and the Compactor falls back to its
@@ -189,7 +173,7 @@ defmodule Alloy.Agent.Config do
       )
 
     {compaction, compaction_explicit} = resolve_compaction(opts[:compaction], max_tokens)
-    tools = Keyword.get(opts, :tools, []) ++ memory_tools(Keyword.get(opts, :memory))
+    tools = Keyword.get(opts, :tools, [])
 
     system_prompt = opts[:system_prompt]
     tool_validation = Keyword.get(opts, :tool_validation, :required)
@@ -366,21 +350,15 @@ defmodule Alloy.Agent.Config do
     end
   end
 
-  defp unknown_options_message([:max_budget_cents]) do
-    ":max_budget_cents was removed in Alloy 0.13. Enforce a budget with " <>
-      ":before_completion middleware instead (see \"Budget limits\" in the Alloy docs)."
-  end
-
   defp unknown_options_message(unknown) do
     case Enum.filter(unknown, &(&1 in @runtime_options)) do
       [] ->
         "unknown options #{inspect(unknown)}. Valid options: #{inspect(@options)} " <>
-          "(Alloy.run/2 and Alloy.stream/3 also take :messages and :on_event). " <>
-          "See docs/upgrading-to-0.13.md for options removed in 0.13."
+          "(Alloy.run/2 and Alloy.stream/3 also take :messages and :on_event)."
 
       runtime ->
         "#{inspect(runtime)} belong to the agent server, which moved to the " <>
-          "alloy_agent package in Alloy 0.13; pass them to AlloyAgent.start_link/1. " <>
+          "alloy_agent package; pass them to AlloyAgent.start_link/1. " <>
           "All unknown options: #{inspect(unknown)}"
     end
   end
@@ -401,17 +379,14 @@ defmodule Alloy.Agent.Config do
     if Compactor in middleware, do: middleware, else: middleware ++ [Compactor]
   end
 
-  defp reject_removed!(provider_config, provider) do
+  defp reject_misplaced_options!(provider_config) do
     if Map.has_key?(provider_config, :output_schema) or
          Map.has_key?(provider_config, "output_schema") do
       raise ArgumentError,
             "pass :output_schema as a top-level Alloy.run/2 option, not inside provider config"
     end
 
-    case Map.get(@removed_provider_options, provider) do
-      {key, message} when is_map_key(provider_config, key) -> raise ArgumentError, message
-      _none -> provider_config
-    end
+    provider_config
   end
 
   defp validate_provider_auth!(provider_config, provider) do
@@ -476,10 +451,6 @@ defmodule Alloy.Agent.Config do
 
     provider_config
   end
-
-  # `memory: binding` is shorthand for `tools: [Alloy.Memory.tool(binding)]`.
-  defp memory_tools(nil), do: []
-  defp memory_tools(binding), do: [Alloy.Memory.tool(binding)]
 
   @doc """
   Returns an updated config with a new provider while preserving unrelated options.
@@ -546,7 +517,7 @@ defmodule Alloy.Agent.Config do
   defp prepare_provider_config!(provider_config, provider_mod) do
     provider_config
     |> normalize_provider_config()
-    |> reject_removed!(provider_mod)
+    |> reject_misplaced_options!()
     |> validate_provider_auth!(provider_mod)
     |> validate_provider_reasoning!()
   end

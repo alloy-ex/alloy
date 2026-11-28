@@ -146,7 +146,6 @@ defmodule MyApp.AlloyOtel do
   defp provider_name(Alloy.Provider.XAI), do: "x_ai"
   defp provider_name(Alloy.Provider.Gemini), do: "gcp.gemini"
   defp provider_name(Alloy.Provider.OpenAICompat), do: "openai_compat"
-  defp provider_name(Alloy.Provider.Codex), do: "codex"
   defp provider_name(other), do: inspect(other)
 end
 ```
@@ -154,7 +153,7 @@ end
 ## Notes
 
 - **Context propagation:** Alloy copies `:"$__current_otel_ctx"` into
-  supervised HTTP/SSE and custom bash workers, so downstream Finch/HTTP spans
+  supervised HTTP/SSE and tool workers, so downstream Finch/HTTP spans
   stay linked to your active `alloy.turn` span when your host also installs
   Finch/Req OpenTelemetry instrumentation (for example `:opentelemetry_finch`).
 - **Usage attributes:** Attach `result.usage` (`input_tokens`, `output_tokens`,

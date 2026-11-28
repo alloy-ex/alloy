@@ -418,8 +418,16 @@ defmodule Alloy.Provider.AnthropicTest do
       # https://platform.claude.com/docs/en/release-notes/overview
       config = Map.put(config_that_captures_request(), :code_execution, true)
 
-      {[memory], _fns} =
-        Alloy.Tool.Registry.build([Alloy.Memory.tool({Alloy.Test.MemoryStore, %{}})])
+      memory_tool =
+        Alloy.Tool.inline(
+          name: "memory",
+          description: "Memory store",
+          input_schema: %{type: "object", properties: %{}},
+          native_types: %{anthropic: "memory_20250818"},
+          execute: fn _, _ -> {:ok, "ok"} end
+        )
+
+      {[memory], _fns} = Alloy.Tool.Registry.build([memory_tool])
 
       tool_defs = [
         %{
@@ -471,7 +479,6 @@ defmodule Alloy.Provider.AnthropicTest do
       # https://platform.claude.com/docs/en/build-with-claude/context-editing
       config =
         config_that_captures_request()
-        |> Map.put(:memory, {Alloy.Test.MemoryStore, %{}})
         |> Map.put(:extra_headers, [{"anthropic-beta", "context-1m-2025-08-07"}])
         |> Map.put(:extra_body, %{
           context_management: %{edits: [%{type: "clear_tool_uses_20250919"}]}
@@ -1875,14 +1882,6 @@ defmodule Alloy.Provider.AnthropicTest do
 
       assert decoded["thinking"] == %{"type" => "adaptive", "display" => "summarized"}
       assert decoded["output_config"] == %{"effort" => "high"}
-    end
-
-    test "the removed :extended_thinking raises instead of silently disabling thinking" do
-      config = Map.put(config_that_captures_request(), :extended_thinking, budget_tokens: 5_000)
-
-      assert_raise ArgumentError, ~r/:extended_thinking was removed/, fn ->
-        Anthropic.complete([Message.user("Think hard")], [], config)
-      end
     end
 
     test "no thinking key in request body unless configured" do

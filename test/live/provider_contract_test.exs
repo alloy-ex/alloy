@@ -10,19 +10,17 @@ defmodule Alloy.Live.ProviderContractTest do
       GEMINI_API_KEY=... mix test --only live_gemini
       XAI_API_KEY=... mix test --only live_xai
       OPENAI_COMPAT_API_KEY=... OPENAI_COMPAT_BASE_URL=... OPENAI_COMPAT_MODEL=... mix test --only live_openai_compat
-      ALLOY_LIVE_CODEX=1 mix test --only live_codex
 
   Optional model overrides:
   - `ALLOY_LIVE_ANTHROPIC_MODEL` (default: `"claude-haiku-4-5"`)
   - `ALLOY_LIVE_OPENAI_MODEL` (default: `"gpt-5-mini"`)
   - `ALLOY_LIVE_GEMINI_MODEL` (default: `"gemini-3.8-flash"`)
   - `ALLOY_LIVE_XAI_MODEL` (default: `"grok-4.3"`)
-  - `ALLOY_LIVE_CODEX_MODEL` (default: `"gpt-5.4"`)
   """
 
   use ExUnit.Case, async: true
 
-  alias Alloy.Provider.{Anthropic, Codex, Gemini, OpenAI, OpenAICompat, XAI}
+  alias Alloy.Provider.{Anthropic, Gemini, OpenAI, OpenAICompat, XAI}
   alias Alloy.{Result, Tool}
 
   @moduletag :live
@@ -70,16 +68,6 @@ defmodule Alloy.Live.ProviderContractTest do
     model = require_env!("OPENAI_COMPAT_MODEL", :live_openai_compat)
 
     assert_provider_contract({OpenAICompat, api_key: api_key, api_url: base_url, model: model})
-  end
-
-  @tag :live_codex
-  test "Codex CLI contract: complete, stream, tool use, output_schema, and tools + output_schema" do
-    unless System.get_env("ALLOY_LIVE_CODEX") in ["1", "true"] do
-      flunk("Set ALLOY_LIVE_CODEX=1 to run :live_codex tests (or filter with --only live_<name>)")
-    end
-
-    model = env_or_default("ALLOY_LIVE_CODEX_MODEL", "gpt-5.4")
-    assert_provider_contract({Codex, model: model})
   end
 
   defp assert_provider_contract(provider) do

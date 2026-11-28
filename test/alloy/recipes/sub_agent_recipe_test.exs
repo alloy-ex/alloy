@@ -47,7 +47,7 @@ defmodule Alloy.Recipes.SubAgentTest do
     def execute(%{"task" => task}, context) do
       case Alloy.run(task,
              provider: Map.fetch!(context, :delegate_provider),
-             tools: [Alloy.Tool.Core.Read],
+             tools: [Alloy.Test.EchoTool],
              max_turns: 8,
              timeout_ms: 60_000
            ) do

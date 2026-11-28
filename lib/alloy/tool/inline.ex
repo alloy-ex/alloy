@@ -25,7 +25,7 @@ defmodule Alloy.Tool.Inline do
 
       Alloy.run("What's the weather in Sydney?",
         provider: provider,
-        tools: [weather, Alloy.Tool.Core.Read]
+        tools: [weather, MyApp.Tools.Lookup]
       )
 
   `tools:` accepts inline tools and tool modules interchangeably.

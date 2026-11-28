@@ -91,11 +91,11 @@ defmodule Alloy.Tool.InlineTest do
 
   describe "Registry with inline tools" do
     test "builds defs and dispatch map from mixed module and inline tools" do
-      {defs, fns} = Registry.build([weather_tool(), Alloy.Tool.Core.Read])
+      {defs, fns} = Registry.build([weather_tool(), Alloy.Test.EchoTool])
 
-      assert [%{name: "get_weather"}, %{name: "read"}] = defs
+      assert [%{name: "get_weather"}, %{name: "echo"}] = defs
       assert %Alloy.Tool.Inline{} = fns["get_weather"]
-      assert fns["read"] == Alloy.Tool.Core.Read
+      assert fns["echo"] == Alloy.Test.EchoTool
     end
 
     test "inline optional fields appear in defs only when set" do

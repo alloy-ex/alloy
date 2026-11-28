@@ -234,7 +234,7 @@ end
 {:ok, result} =
   Alloy.run("Search the docs for compaction",
     provider: provider,
-    tools: MyApp.MCPTools.all() ++ [Alloy.Tool.Core.Read]
+    tools: MyApp.MCPTools.all() ++ [MyApp.Tools.Lookup]
   )
 ```
 
