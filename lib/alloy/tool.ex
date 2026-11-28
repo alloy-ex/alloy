@@ -103,10 +103,11 @@ defmodule Alloy.Tool do
   Context is a map that may contain:
   - `:working_directory` - base path for file operations
   - `:allowed_paths` - list of allowed directory prefixes for file access
-  - `:on_tool_update` - injected 1-arity callback `(String.t() -> :ok)` when
-    running inside `Alloy.Tool.Executor`; call via `Map.get(context, :on_tool_update)`
-    so tools remain callable directly outside the executor to emit incremental
-    `:tool_update` events marshalled onto the caller process
+  - `:on_tool_update` - optional 1-arity callback `(String.t() -> :ok)` injected
+    by `Alloy.Tool.Executor` only when an `:on_event` subscriber is active; guard
+    with `if is_function(cb = context[:on_tool_update], 1), do: cb.(chunk)` so
+    tools work without `:on_event` and in direct unit tests while emitting
+    incremental `:tool_update` events marshalled onto the caller process when subscribed
   - any custom keys added by middleware
 
   Returns `{:ok, string}` or `{:error, string}` for text-only results.

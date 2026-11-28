@@ -150,8 +150,18 @@ defmodule Alloy.Provider.RetryTest do
       end
     end
 
-    test "does not retry quota, auth, overflow or invalid requests" do
-      for kind <- [:quota, :auth, :context_overflow, :invalid_request, :unknown] do
+    test "does not retry non-retryable error kinds" do
+      for kind <- [
+            :quota,
+            :auth,
+            :context_overflow,
+            :invalid_request,
+            :protocol_error,
+            :session_uncertain,
+            :shutdown,
+            :cancelled,
+            :unknown
+          ] do
         refute Retry.retryable?(%Error{kind: kind, message: "x"})
       end
     end

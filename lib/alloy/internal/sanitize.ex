@@ -81,23 +81,6 @@ defmodule Alloy.Internal.Sanitize do
     end
   end
 
-  # Returns a bounded, value-safe summary for a caught `:error`, `:exit`, or
-  # `:throw` crash without leaking captured context or arguments.
-  @spec crash_summary(:error | :exit | :throw, term(), Exception.stacktrace(), pos_integer()) ::
-          String.t()
-  def crash_summary(kind, reason, stacktrace, max_bytes \\ 500)
-
-  def crash_summary(:error, reason, stacktrace, max_bytes) do
-    case Exception.normalize(:error, reason, stacktrace) do
-      %ErlangError{original: orig} -> "error: #{exit_summary(orig, max_bytes)}"
-      exception -> exception_summary(exception, max_bytes)
-    end
-  end
-
-  def crash_summary(kind, reason, _stacktrace, max_bytes) do
-    "#{kind}: #{exit_summary(reason, max_bytes)}"
-  end
-
   # Returns a bounded, value-safe summary for a process exit or thrown term.
   #
   # Recursively unwraps stacktrace wrappers (`{reason, stacktrace}`) and OTP

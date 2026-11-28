@@ -14,8 +14,13 @@ providers (`Anthropic`, `OpenAI`, `Gemini`, `XAI`, and `OpenAICompat`) with zero
 OS subprocess spawning.
 
 **Migration:** If you drive a local CLI agent such as `codex`, implement the
-`Alloy.Provider` behaviour in your application (or copy the `v0.16.0` Codex
-modules from git tag `v0.16.0` into your own app namespace).
+`Alloy.Provider` behaviour in your application. If you copy the `v0.16.0`
+Codex modules (`lib/alloy/provider/codex*.ex`) from git tag `v0.16.0` into
+your own namespace, also copy `lib/alloy/os_process.ex` (which `CodexRunner`
+uses for process-group termination) and replace references to private
+`@moduledoc false` modules (`Alloy.Internal.*`, `Alloy.OwnedWorker`,
+`Alloy.Provider.HTTP`, and `Alloy.TaskSupervisor`) with application-owned
+helpers.
 
 ### 2. Removed built-in local coding tools (`Alloy.Tool.Core.*`)
 
@@ -27,10 +32,21 @@ modules from git tag `v0.16.0` into your own app namespace).
   your own sandbox/isolation policy.
 - `Alloy.Tool.resolve_path/2` (with symlink-safe `:allowed_paths` enforcement)
   remains in core for custom file tools.
-- Tools that stream incremental output can call `context[:on_tool_update].(chunk)`
-  to emit v1 `:tool_update` events.
-- If you want the exact `v0.16.0` implementations, copy `lib/alloy/tool/core/`
-  from git tag `v0.16.0` into your application namespace.
+- Tools that stream incremental output can emit v1 `:tool_update` events by
+  checking for the optional `:on_tool_update` callback (which `Alloy.Tool.Executor`
+  injects only when an `:on_event` subscriber is active):
+
+```elixir
+if is_function(on_update = context[:on_tool_update], 1) do
+  on_update.(chunk)
+end
+```
+
+- If you copy `lib/alloy/tool/core/` from git tag `v0.16.0` into your
+  application namespace, also copy `lib/alloy/os_process.ex` (used by `Bash`)
+  and replace references to private `@moduledoc false` modules
+  (`Alloy.Internal.*`, `Alloy.OwnedWorker`, and `Alloy.TaskSupervisor`) with
+  application-owned helpers.
 
 ### 3. Removed `Alloy.Memory` and the `:memory` shorthand option
 

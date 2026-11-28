@@ -69,6 +69,7 @@ defmodule Alloy.Agent.ConfigTest do
       config =
         Config.from_opts(
           provider: {Alloy.Provider.OpenAI, [model: "gpt-5.4"]},
+          model_metadata_overrides: %{"gpt-5.4" => 900_000},
           tools: [Alloy.Test.EchoTool],
           system_prompt: "Be brief.",
           max_turns: 7
@@ -96,6 +97,7 @@ defmodule Alloy.Agent.ConfigTest do
     end
 
     test "re-derives max_tokens unless it was set explicitly", %{config: config} do
+      assert config.max_tokens == 900_000
       derived = Config.with_provider(config, {Alloy.Provider.OpenAI, model: "acme-reasoner"})
       assert derived.max_tokens == ModelMetadata.default_context_window()
 

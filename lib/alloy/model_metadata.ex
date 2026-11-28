@@ -2,9 +2,11 @@ defmodule Alloy.ModelMetadata do
   @moduledoc """
   Minimal default `Alloy.ModelCatalog` implementation.
 
-  Returns `default_context_window/0` (`200_000` tokens) for all models unless
-  overridden via `:max_tokens`, `:model_metadata_overrides`, or a custom
-  `:model_catalog`.
+  `context_window/1` returns `nil` for all models (and `Alloy.ModelCatalog.info/2`
+  likewise returns `context_window: nil` with this catalog). `default_context_window/0`
+  returns `200_000`, which `Alloy.Agent.Config` uses as the fallback budget when
+  no explicit `:max_tokens`, `:model_metadata_overrides`, or custom
+  `:model_catalog` supplies a context window.
 
   For vendor-specific context windows, output limits, capability flags, or
   pricing, implement `Alloy.ModelCatalog` (for example backed by

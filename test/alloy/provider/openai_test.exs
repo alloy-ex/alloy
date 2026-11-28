@@ -80,6 +80,40 @@ defmodule Alloy.Provider.OpenAITest do
       assert tool_call.input == %{"file_path" => "mix.exs"}
     end
 
+    test "serializes tools with Anthropic-only native_types as ordinary JSON Schema function tools" do
+      memory_tool =
+        Alloy.Tool.inline(
+          name: "memory",
+          description: "Read or update memory entries",
+          input_schema: %{
+            type: "object",
+            properties: %{command: %{type: "string"}},
+            required: ["command"]
+          },
+          native_types: %{anthropic: "memory_20250818"},
+          execute: fn _, _ -> {:ok, "ok"} end
+        )
+
+      {tool_defs, _fns} = Alloy.Tool.Registry.build([memory_tool])
+      config = config_that_captures_request()
+
+      assert {:ok, _} = OpenAI.complete([Message.user("Remember this")], tool_defs, config)
+      assert_received {:request_body, body}
+
+      assert [
+               %{
+                 "type" => "function",
+                 "name" => "memory",
+                 "description" => "Read or update memory entries",
+                 "parameters" => %{
+                   "type" => "object",
+                   "properties" => %{"command" => %{"type" => "string"}},
+                   "required" => ["command"]
+                 }
+               }
+             ] = Jason.decode!(body)["tools"]
+    end
+
     test "handles text + tool calls in same response" do
       config =
         config_with_response(%{

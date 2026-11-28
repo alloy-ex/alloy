@@ -7,6 +7,23 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   alias Alloy.Provider.{Anthropic, Error, OpenAI, OpenAICompat}
   alias Alloy.Provider.Test, as: TestProvider
 
+  defmodule CustomCancelledProvider do
+    @behaviour Alloy.Provider
+
+    @impl true
+    def complete(_messages, _tools, config) do
+      Cancel.cancel(config.alloy_cancel_token)
+      {:error, %Error{kind: :cancelled, message: "custom cancel guidance"}}
+    end
+
+    @impl true
+    def stream(_messages, _tools, config, on_chunk) do
+      on_chunk.("partial")
+      Cancel.cancel(config.alloy_cancel_token)
+      {:error, %Error{kind: :cancelled, message: "custom stream cancel guidance"}}
+    end
+  end
+
   defmodule BlockingAdapter do
     def run(req) do
       [probe_id] = Req.Request.get_header(req, "x-probe-id")
@@ -1151,6 +1168,45 @@ defmodule Alloy.CancelSteeringFollowUpTest do
 
       assert ov_res.messages == overflow_history ++ [Message.user("trigger overflow")]
       assert length(Agent.get(ov_pid, & &1)) == 1
+    end
+
+    test "preserves custom provider %Error{kind: :cancelled} message on run and stream when cancel_token is cancelled" do
+      token_run = Cancel.new()
+
+      assert {:error,
+              %Result{
+                status: :cancelled,
+                error: :cancelled,
+                metadata: %{
+                  run: %{
+                    provider_error: %Error{kind: :cancelled, message: "custom cancel guidance"}
+                  }
+                }
+              }} =
+               Alloy.run("hi",
+                 provider: CustomCancelledProvider,
+                 cancel_token: token_run
+               )
+
+      token_stream = Cancel.new()
+
+      assert {:error,
+              %Result{
+                status: :cancelled,
+                error: :cancelled,
+                metadata: %{
+                  run: %{
+                    provider_error: %Error{
+                      kind: :cancelled,
+                      message: "custom stream cancel guidance"
+                    }
+                  }
+                }
+              }} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider: CustomCancelledProvider,
+                 cancel_token: token_stream
+               )
     end
   end
 
