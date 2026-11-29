@@ -1957,11 +1957,12 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert_received {:tel_text_delta, %{event: :text_delta, turn: 1}}
     end
 
-    test "late call_id resolution, interleaved buffered order, and Chat Completions prefix preservation" do
+    test "late call_id resolution, multi-call terminal catch-up, and Chat Completions prefix preservation" do
       parent = self()
 
-      # 1. OpenAI Responses: output_item.added without call_id buffers until response.completed
-      #    resolves call_id (never emitting item_id "fc_1"), and retries if response.failed arrives first.
+      # 1. OpenAI Responses: output_item.added without call_id skips interim deltas until
+      #    response.completed resolves call_id (never emitting item_id "fc_1"), and retries
+      #    if response.failed arrives first.
       late_id_plug =
         sse_plug(
           sse_event("response.output_item.added", %{
@@ -3023,9 +3024,9 @@ defmodule Alloy.ReasoningAndEventsTest do
     test "OpenAI Responses preserves output_item.added prefix and suppresses mismatched output_index deltas" do
       parent = self()
 
-      # 1. OpenAI/xAI: non-empty arguments prefix in output_item.added is preserved once and
-      #    combines with subsequent deltas without duplication on .done/.completed (both with
-      #    immediate call_id and deferred call_id).
+      # 1. OpenAI/xAI: non-empty arguments prefix in output_item.added is preserved once when
+      #    call_id is immediate, and deferred-call_id calls catch up cleanly on .done/.completed
+      #    without duplication.
       for include_call_id? <- [true, false] do
         added_item =
           %{

@@ -33,7 +33,7 @@ harness:
 - **Remove** `Alloy.Provider.Codex*`, `Alloy.Tool.Core.*`, `Alloy.OSProcess`,
   `Alloy.Memory*`, `Alloy.Provider.OpenAI.JSONPrefix`, and the `:memory` /
   `:max_budget_cents` / `:extended_thinking` / `:auth_path` shims.
-- **Simplify** `Alloy.Provider.OpenAI.Stream` (~764 L → ~230 L) to straight
+- **Simplify** `Alloy.Provider.OpenAI.Stream` (~764 L → ~320 L) to straight
   pass-through SSE streaming with exact byte-prefix catch-up, treating
   `:tool_call_delta` as a best-effort UI preview while authoritative decoded
   arguments always come from `OpenAI.parse_response/1`.

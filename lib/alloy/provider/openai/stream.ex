@@ -99,7 +99,7 @@ defmodule Alloy.Provider.OpenAI.Stream do
     acc
   end
 
-  defp process_stream_event(acc, event_type, %{"delta" => delta})
+  defp process_stream_event(%{has_on_event?: true} = acc, event_type, %{"delta" => delta})
        when event_type in [
               "response.reasoning_summary_text.delta",
               "response.reasoning_text.delta"
@@ -109,7 +109,7 @@ defmodule Alloy.Provider.OpenAI.Stream do
   end
 
   defp process_stream_event(
-         acc,
+         %{has_on_event?: true} = acc,
          event_type,
          %{"item" => %{"type" => "function_call"} = item} = payload
        )
@@ -118,7 +118,7 @@ defmodule Alloy.Provider.OpenAI.Stream do
   end
 
   defp process_stream_event(
-         acc,
+         %{has_on_event?: true} = acc,
          "response.function_call_arguments.delta",
          %{"delta" => delta} = payload
        )
@@ -177,7 +177,13 @@ defmodule Alloy.Provider.OpenAI.Stream do
           {:tool_call_delta, %{id: call_id, index: index, name: name, arguments_delta: ""}}
         )
 
-        %{id: call_id, index: index, name: name, emitted_args: ""}
+        %{
+          id: call_id,
+          item_id: normalize_item_id(item_id),
+          index: index,
+          name: name,
+          emitted_args: ""
+        }
       end
 
     args = item_args_string(item, event_type)
@@ -185,15 +191,19 @@ defmodule Alloy.Provider.OpenAI.Stream do
     put_call(acc, item_id, call_id, updated_meta)
   end
 
-  defp handle_function_call_delta(acc, item_id, raw_index, delta) do
+  defp handle_function_call_delta(acc, raw_item_id, raw_index, delta) do
+    item_id = normalize_item_id(raw_item_id)
+
     case lookup_call(acc.calls, item_id, raw_index) do
-      %{id: id, index: idx, name: name, emitted_args: emitted} = meta
-      when is_nil(raw_index) or raw_index == idx ->
+      %{id: id, item_id: known_item_id, index: idx, name: name, emitted_args: emitted} = meta
+      when (is_nil(raw_index) or raw_index === idx) and
+             (is_nil(item_id) or is_nil(known_item_id) or item_id == known_item_id) ->
         acc.on_event.(
           {:tool_call_delta, %{id: id, index: idx, name: name, arguments_delta: delta}}
         )
 
-        put_call(acc, item_id, id, %{meta | emitted_args: emitted <> delta})
+        updated_meta = %{meta | item_id: known_item_id || item_id, emitted_args: emitted <> delta}
+        put_call(acc, item_id, id, updated_meta)
 
       _ ->
         acc
@@ -221,15 +231,15 @@ defmodule Alloy.Provider.OpenAI.Stream do
     end
   end
 
-  defp put_call(acc, item_id, call_id, meta) do
+  defp put_call(acc, raw_item_id, call_id, meta) do
+    item_id = normalize_item_id(raw_item_id)
+
     calls =
       acc.calls
       |> Map.put(call_id, meta)
       |> Map.put({:index, meta.index}, call_id)
       |> then(fn map ->
-        if is_binary(item_id) and item_id != "",
-          do: Map.put(map, {:item_id, item_id}, call_id),
-          else: map
+        if item_id, do: Map.put(map, {:item_id, item_id}, call_id), else: map
       end)
 
     %{acc | calls: calls}
@@ -237,11 +247,14 @@ defmodule Alloy.Provider.OpenAI.Stream do
 
   defp lookup_call(calls, item_id, index) do
     call_id =
-      (is_binary(item_id) and item_id != "" and Map.get(calls, {:item_id, item_id})) ||
+      (item_id && Map.get(calls, {:item_id, item_id})) ||
         (is_integer(index) and index >= 0 and Map.get(calls, {:index, index}))
 
     if call_id, do: Map.get(calls, call_id)
   end
+
+  defp normalize_item_id(item_id) when is_binary(item_id) and item_id != "", do: item_id
+  defp normalize_item_id(_), do: nil
 
   defp valid_call_header?(index, call_id, name) do
     is_integer(index) and index >= 0 and is_binary(call_id) and call_id != "" and

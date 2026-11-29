@@ -1911,38 +1911,158 @@ defmodule Alloy.Provider.OpenAITest do
       assert_received {:ev, {:tool_call_delta, %{id: "call_1", arguments_delta: ~s("mix.exs"})}}}
     end
 
-    test "returns authoritative decoded terminal arguments even when interim delta formatting differs" do
+    test "returns authoritative decoded terminal arguments without synthesizing tails when interim previews differ or contradict" do
       test_pid = self()
 
-      chunks = [
-        sse_response_event("response.output_item.added", %{
-          "output_index" => 0,
-          "item" => %{
-            "type" => "function_call",
-            "id" => "fc_1",
-            "call_id" => "call_1",
-            "name" => "read"
+      cases = [
+        # Formatting mismatch + string terminal (no .done)
+        {~s({"path": ), nil, ~s({"path":"mix.exs"}), %{"path" => "mix.exs"}},
+        # Contradictory preview + .done followed by .completed (string terminal)
+        {~s({"path":"wrong.exs"), ~s({"path":"mix.exs"}), ~s({"path":"mix.exs"}),
+         %{"path" => "mix.exs"}},
+        # Contradictory preview + map-typed terminal across .done and .completed
+        {~s({"z":99,), %{"a" => 1, "z" => 2}, %{"a" => 1, "z" => 2}, %{"a" => 1, "z" => 2}}
+      ]
+
+      for {preview_delta, done_args, completed_args, expected_input} <- cases do
+        done_chunks =
+          if is_nil(done_args) do
+            []
+          else
+            [
+              sse_response_event("response.output_item.done", %{
+                "output_index" => 0,
+                "item" => %{
+                  "type" => "function_call",
+                  "id" => "fc_1",
+                  "call_id" => "call_1",
+                  "name" => "read",
+                  "arguments" => done_args
+                }
+              })
+            ]
+          end
+
+        chunks =
+          [
+            sse_response_event("response.output_item.added", %{
+              "output_index" => 0,
+              "item" => %{
+                "type" => "function_call",
+                "id" => "fc_1",
+                "call_id" => "call_1",
+                "name" => "read"
+              }
+            }),
+            sse_response_event("response.function_call_arguments.delta", %{
+              "item_id" => "fc_1",
+              "output_index" => 0,
+              "delta" => preview_delta
+            })
+          ] ++
+            done_chunks ++
+            [
+              sse_response_completed([
+                %{
+                  "type" => "function_call",
+                  "id" => "fc_1",
+                  "call_id" => "call_1",
+                  "name" => "read",
+                  "arguments" => completed_args
+                }
+              ]),
+              "data: [DONE]\n\n"
+            ]
+
+        Req.Test.stub(__MODULE__, sse_chunks_plug(chunks))
+
+        config = %{
+          api_key: "sk-test",
+          model: "gpt-5.4",
+          on_event: fn ev -> send(test_pid, {:ev, ev}) end,
+          req_options: [plug: {Req.Test, __MODULE__}, retry: false]
+        }
+
+        assert {:ok, %{stop_reason: :tool_use, messages: [msg]}} =
+                 ResponsesStream.stream(
+                   "https://api.openai.com/v1/responses",
+                   [{"authorization", "Bearer sk-test"}],
+                   %{"model" => "gpt-5.4", "input" => []},
+                   fn _ -> :ok end,
+                   config
+                 )
+
+        assert [%{type: "tool_use", id: "call_1", name: "read", input: ^expected_input}] =
+                 msg.content
+
+        assert_received {:ev,
+                         {:tool_call_delta,
+                          %{id: "call_1", index: 0, name: "read", arguments_delta: ""}}}
+
+        assert_received {:ev,
+                         {:tool_call_delta,
+                          %{
+                            id: "call_1",
+                            index: 0,
+                            name: "read",
+                            arguments_delta: ^preview_delta
+                          }}}
+
+        refute_received {:ev, {:tool_call_delta, _}}
+      end
+    end
+
+    test "suppresses terminal :tool_call_delta on refusal, supports terminal item.id fallback, and ignores mismatched item_id deltas" do
+      test_pid = self()
+
+      # 1. Refusal (status: "incomplete", reason: "content_filter") suppresses terminal :tool_call_delta
+      refusal_chunks = [
+        sse_response_event("response.incomplete", %{
+          "response" => %{
+            "id" => "resp_refusal",
+            "object" => "response",
+            "status" => "incomplete",
+            "incomplete_details" => %{"reason" => "content_filter"},
+            "output" => [
+              function_call_item("call_ref", "read", ~s({"path":"mix.exs"}))
+            ]
           }
         }),
-        sse_response_event("response.function_call_arguments.delta", %{
-          "item_id" => "fc_1",
-          "output_index" => 0,
-          "delta" => ~s({"path": )
-        }),
+        "data: [DONE]\n\n"
+      ]
+
+      Req.Test.stub(__MODULE__, sse_chunks_plug(refusal_chunks))
+
+      assert {:ok, %{stop_reason: :refusal, messages: [%Alloy.Message{content: []}]}} =
+               ResponsesStream.stream(
+                 "https://api.openai.com/v1/responses",
+                 [{"authorization", "Bearer sk-test"}],
+                 %{"model" => "gpt-5.4", "input" => []},
+                 fn _ -> :ok end,
+                 %{
+                   api_key: "sk-test",
+                   model: "gpt-5.4",
+                   on_event: fn ev -> send(test_pid, {:ev, ev}) end,
+                   req_options: [plug: {Req.Test, __MODULE__}, retry: false]
+                 }
+               )
+
+      refute_received {:ev, {:tool_call_delta, _}}
+
+      # 2. Terminal function_call without call_id falls back to item["id"]
+      fallback_id_chunks = [
         sse_response_completed([
-          function_call_item("call_1", "read", ~s({"path":"mix.exs"}))
+          %{
+            "type" => "function_call",
+            "id" => "fc_only",
+            "name" => "read",
+            "arguments" => ~s({"path":"README.md"})
+          }
         ]),
         "data: [DONE]\n\n"
       ]
 
-      Req.Test.stub(__MODULE__, sse_chunks_plug(chunks))
-
-      config = %{
-        api_key: "sk-test",
-        model: "gpt-5.4",
-        on_event: fn ev -> send(test_pid, {:ev, ev}) end,
-        req_options: [plug: {Req.Test, __MODULE__}, retry: false]
-      }
+      Req.Test.stub(__MODULE__, sse_chunks_plug(fallback_id_chunks))
 
       assert {:ok, %{stop_reason: :tool_use, messages: [msg]}} =
                ResponsesStream.stream(
@@ -1950,13 +2070,90 @@ defmodule Alloy.Provider.OpenAITest do
                  [{"authorization", "Bearer sk-test"}],
                  %{"model" => "gpt-5.4", "input" => []},
                  fn _ -> :ok end,
-                 config
+                 %{
+                   api_key: "sk-test",
+                   model: "gpt-5.4",
+                   on_event: fn ev -> send(test_pid, {:ev, ev}) end,
+                   req_options: [plug: {Req.Test, __MODULE__}, retry: false]
+                 }
                )
 
-      assert [%{type: "tool_use", id: "call_1", name: "read", input: %{"path" => "mix.exs"}}] =
+      assert [%{type: "tool_use", id: "fc_only", name: "read", input: %{"path" => "README.md"}}] =
                msg.content
 
-      assert_received {:ev, {:tool_call_delta, %{id: "call_1", arguments_delta: ~s({"path": )}}}
+      assert_received {:ev,
+                       {:tool_call_delta,
+                        %{id: "fc_only", index: 0, name: "read", arguments_delta: ""}}}
+
+      assert_received {:ev,
+                       {:tool_call_delta,
+                        %{
+                          id: "fc_only",
+                          index: 0,
+                          name: "read",
+                          arguments_delta: ~s({"path":"README.md"})
+                        }}}
+
+      refute_received {:ev, {:tool_call_delta, _}}
+
+      # 3. Delta with an unregistered item_id targeting another call's output_index is ignored
+      mismatched_item_chunks = [
+        sse_response_event("response.output_item.added", %{
+          "output_index" => 0,
+          "item" => %{
+            "type" => "function_call",
+            "id" => "fc_0",
+            "call_id" => "call_0",
+            "name" => "read"
+          }
+        }),
+        sse_response_event("response.function_call_arguments.delta", %{
+          "item_id" => "fc_other",
+          "output_index" => 0,
+          "delta" => ~s({"wrong":true})
+        }),
+        sse_response_event("response.function_call_arguments.delta", %{
+          "item_id" => "fc_0",
+          "output_index" => 0,
+          "delta" => ~s({"path":"a"})
+        }),
+        sse_response_completed([
+          %{
+            "type" => "function_call",
+            "id" => "fc_0",
+            "call_id" => "call_0",
+            "name" => "read",
+            "arguments" => ~s({"path":"a"})
+          }
+        ]),
+        "data: [DONE]\n\n"
+      ]
+
+      Req.Test.stub(__MODULE__, sse_chunks_plug(mismatched_item_chunks))
+
+      assert {:ok, %{stop_reason: :tool_use}} =
+               ResponsesStream.stream(
+                 "https://api.openai.com/v1/responses",
+                 [{"authorization", "Bearer sk-test"}],
+                 %{"model" => "gpt-5.4", "input" => []},
+                 fn _ -> :ok end,
+                 %{
+                   api_key: "sk-test",
+                   model: "gpt-5.4",
+                   on_event: fn ev -> send(test_pid, {:ev, ev}) end,
+                   req_options: [plug: {Req.Test, __MODULE__}, retry: false]
+                 }
+               )
+
+      assert_received {:ev,
+                       {:tool_call_delta,
+                        %{id: "call_0", index: 0, name: "read", arguments_delta: ""}}}
+
+      assert_received {:ev,
+                       {:tool_call_delta,
+                        %{id: "call_0", index: 0, name: "read", arguments_delta: ~s({"path":"a"})}}}
+
+      refute_received {:ev, {:tool_call_delta, _}}
     end
   end
 

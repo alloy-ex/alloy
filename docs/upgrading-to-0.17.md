@@ -112,9 +112,11 @@ speculative alias-rotation/reconciliation conflict checks from OpenAI/xAI
 Responses streaming:
 
 - `:tool_call_delta` events on `Alloy.Provider.OpenAI` / `Alloy.Provider.XAI`
-  forward streamed `response.function_call_arguments.delta` frames verbatim,
-  emitting whole-item calls or exact byte-prefix (`String.starts_with?/2`)
-  tail suffixes on `response.output_item.done` / `response.completed`.
+  forward streamed `response.function_call_arguments.delta` frames verbatim once
+  the call's `call_id` header is registered (deltas arriving before `call_id` is
+  present are skipped rather than buffered), emitting whole-item calls or exact
+  byte-prefix (`String.starts_with?/2`) catch-up suffixes on
+  `response.output_item.done` / `response.completed`.
 - If a non-standard server reformats or reorders JSON between interim deltas
   and `response.completed`, Alloy no longer fails with `:malformed_reply` or
   synthesizes synthetic JSON tails; `:tool_call_delta` is a best-effort UI
