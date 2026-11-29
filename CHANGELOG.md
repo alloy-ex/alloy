@@ -19,6 +19,7 @@ the built-in memory tool contract. See
 - **Removed `Alloy.Memory` and `:memory`:** Removed `Alloy.Memory`, `Alloy.Memory.Router`, and the top-level `:memory` option on `Alloy.run/2` / `Alloy.Agent.Config`. `Alloy.Tool` retains `native_types/0` (e.g. `%{anthropic: "memory_20250818"}`) for application-owned memory tools.
 - **Minimal `Alloy.ModelMetadata` default catalog:** Removed hardcoded vendor model/pricing/capability tables (`max_output_tokens/1`, `capabilities/1`, `pricing/1`). `Alloy.ModelMetadata.context_window/1` returns `nil` (falling back to `200_000` tokens), and `:model_metadata_overrides` uses exact matching unless `:suffix_patterns` is specified. Use `:max_tokens`, `:model_metadata_overrides`, or a custom `Alloy.ModelCatalog` (such as `llm_db`) for model-specific budgets and metadata.
 - **Retired `v0.13` removed-option guards:** Removed special-case `v0.13` error guards for `:max_budget_cents`, `:extended_thinking`, and `:auth_path`.
+- **Simplified OpenAI/xAI Responses `:tool_call_delta` streaming:** Removed internal `Alloy.Provider.OpenAI.JSONPrefix` tail synthesis and speculative delta-reconciliation conflict checks; `:tool_call_delta` forwards streamed deltas verbatim (with exact byte-prefix catch-up on `.done`/`.completed`) as a best-effort preview while authoritative decoded arguments always come from the terminal response (`:tool_start` / `result.messages`).
 
 ## [0.16.0] - 2026-11-26
 

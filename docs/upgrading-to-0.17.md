@@ -55,14 +55,16 @@ end
 
 **Migration:** `Alloy.Tool` still supports `native_types/0` (and `native_types:`
 on `Alloy.Tool.inline/1`), so you can mount Anthropic's native `memory_20250818`
-tool (or any custom memory tool) directly in `:tools`:
+tool (or any custom memory tool) directly in `:tools`. Supply your full JSON
+Schema for non-Anthropic providers (which receive the schema verbatim) and
+enforce `/memories` path validation inside your router:
 
 ```elixir
 memory_tool =
   Alloy.Tool.inline(
     name: "memory",
     description: "Read and update persistent agent memory",
-    input_schema: %{type: "object", properties: %{command: %{type: "string"}}},
+    input_schema: MyApp.MemoryRouter.input_schema(),
     concurrent?: false,
     native_types: %{anthropic: "memory_20250818"},
     execute: &MyApp.MemoryRouter.execute/2
@@ -70,6 +72,10 @@ memory_tool =
 
 Alloy.run(prompt, provider: provider, tools: [memory_tool])
 ```
+
+If you copy `lib/alloy/memory.ex` and `lib/alloy/memory/router.ex` from git
+tag `v0.16.0` into your own namespace, replace references to private
+`Alloy.Internal.Sanitize` with an application-owned helper.
 
 ### 4. Minimal `Alloy.ModelMetadata` default catalog
 
@@ -94,6 +100,24 @@ see [Using `llm_db` as an `Alloy.ModelCatalog`](recipes/llm-db-catalog.md)).
 
 The legacy `v0.13` deprecation error guards for `:max_budget_cents`,
 `Alloy.Provider.Anthropic`'s `:extended_thinking`, and `:auth_path` have been
-retired. `:max_budget_cents` now raises the standard unknown-option
-`ArgumentError`, and provider-config maps no longer special-case
-`:extended_thinking` or `:auth_path`.
+retired. Top-level `:max_budget_cents` now raises the standard unknown-option
+`ArgumentError`, while legacy `:extended_thinking` or `:auth_path` keys passed
+inside provider-config maps are silently ignored (use top-level `:reasoning`
+or `:extra_body` instead).
+
+### 6. Simplified OpenAI/xAI Responses `:tool_call_delta` streaming
+
+Removed internal `Alloy.Provider.OpenAI.JSONPrefix` tail synthesis and
+speculative alias-rotation/reconciliation conflict checks from OpenAI/xAI
+Responses streaming:
+
+- `:tool_call_delta` events on `Alloy.Provider.OpenAI` / `Alloy.Provider.XAI`
+  forward streamed `response.function_call_arguments.delta` frames verbatim,
+  emitting whole-item calls or exact byte-prefix (`String.starts_with?/2`)
+  tail suffixes on `response.output_item.done` / `response.completed`.
+- If a non-standard server reformats or reorders JSON between interim deltas
+  and `response.completed`, Alloy no longer fails with `:malformed_reply` or
+  synthesizes synthetic JSON tails; `:tool_call_delta` is a best-effort UI
+  preview, and authoritative decoded arguments always come from `:tool_start`
+  and `result.messages`.
+

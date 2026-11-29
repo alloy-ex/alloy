@@ -114,9 +114,8 @@
           {Credo.Check.Warning.ExpensiveEmptyEnumCheck, []},
           {Credo.Check.Warning.IExPry, []},
           {Credo.Check.Warning.IoInspect, []},
-          # Subprocesses get an explicit environment so API keys in the
-          # BEAM's environment don't leak to commands the model runs.
-          # Test helpers shell out to inspect fixtures, not to run model input.
+          # Defense-in-depth for a pure BEAM/HTTP core: prevent accidental
+          # OS subprocess calls in lib/ from inheriting ambient BEAM env vars.
           {Credo.Check.Warning.LeakyEnvironment, [files: %{excluded: ["test/"]}]},
           {Credo.Check.Warning.MapGetUnsafePass, []},
           {Credo.Check.Warning.MissedMetadataKeyInLoggerConfig, []},

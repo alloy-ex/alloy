@@ -31,8 +31,12 @@ from `alloy` core so the core Hex package is a 100% pure BEAM/HTTP agent
 harness:
 
 - **Remove** `Alloy.Provider.Codex*`, `Alloy.Tool.Core.*`, `Alloy.OSProcess`,
-  `Alloy.Memory*`, and the `:memory` / `:max_budget_cents` /
-  `:extended_thinking` / `:auth_path` shims.
+  `Alloy.Memory*`, `Alloy.Provider.OpenAI.JSONPrefix`, and the `:memory` /
+  `:max_budget_cents` / `:extended_thinking` / `:auth_path` shims.
+- **Simplify** `Alloy.Provider.OpenAI.Stream` (~764 L → ~230 L) to straight
+  pass-through SSE streaming with exact byte-prefix catch-up, treating
+  `:tool_call_delta` as a best-effort UI preview while authoritative decoded
+  arguments always come from `OpenAI.parse_response/1`.
 - **Shrink** `Alloy.ModelMetadata` to a minimal default `Alloy.ModelCatalog`
   (`default_context_window/0` = `200_000`, `context_window/1` = `nil`, plus
   `override_window/2` for `:model_metadata_overrides`), keeping the full
@@ -43,7 +47,7 @@ harness:
 
 ## Consequences
 
-- `alloy` drops from 57 to 46 `lib/` files (~21.2k → ~17.8k lines) and carries
+- `alloy` drops from 57 to 45 `lib/` files (~21.2k → ~16.5k lines) and carries
   zero OS subprocess or POSIX signal-group code.
 - Breaking changes are documented in `docs/upgrading-to-0.17.md`; downstream
   apps that want Codex, local coding tools, or `/memories` own them or mount

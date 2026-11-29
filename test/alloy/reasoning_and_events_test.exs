@@ -203,7 +203,7 @@ defmodule Alloy.ReasoningAndEventsTest do
     end
   end
 
-  describe "portable :reasoning across all 6 providers" do
+  describe "portable :reasoning across all 5 providers" do
     test "Anthropic translates effort/display, coexists with :output_schema, omits on :off, and respects extra_body" do
       parent = self()
 
@@ -2152,7 +2152,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert Enum.map_join(pref_deltas, & &1.arguments_delta) == "{\"x\":1}"
     end
 
-    test "whole-item Responses tool call args, sticky rejected header, provider-level on_event telemetry, and atom-key Gemini extra_body" do
+    test "whole-item Responses tool call args, provider-level on_event telemetry, and atom-key Gemini extra_body" do
       parent = self()
 
       # 1. Whole-item Responses function_call (xAI style, zero function_call_arguments.delta events)
@@ -2213,63 +2213,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert Enum.all?(xai_deltas, &(&1.id == "call_xai" and &1.name == "echo"))
       assert Enum.map_join(xai_deltas, & &1.arguments_delta) == "{\"text\":\"whole\"}"
 
-      # 2. Rejected interim header stays sticky and is NOT revived by later output_item.done.
-      sticky_rej_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_stick",
-              "call_id" => "c_s",
-              "name" => ""
-            }
-          }) <>
-            sse_event("response.output_item.done", %{
-              "type" => "response.output_item.done",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_stick",
-                "call_id" => "c_s",
-                "name" => "echo",
-                "arguments" => "{\"text\":\"ok\"}"
-              }
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_stick",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "done"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      assert {:ok, _} =
-               OpenAI.stream(
-                 [Message.user("hi")],
-                 [],
-                 %{
-                   api_key: "sk-oai",
-                   model: "gpt-5.4",
-                   req_options: [plug: sticky_rej_plug],
-                   on_event: &send(parent, {:stick_ev, &1})
-                 },
-                 fn _ -> :ok end
-               )
-
-      refute Enum.any?(drain_tagged(:stick_ev), &match?({:tool_call_delta, _}, &1))
-
-      # 3. Provider-level :on_event without top-level :on_event still emits [:alloy, :event] :text_delta telemetry.
+      # 2. Provider-level :on_event without top-level :on_event still emits [:alloy, :event] :text_delta telemetry.
       tel_id = "slice2-provider-on-event-tel-#{inspect(make_ref())}"
 
       :telemetry.attach(
@@ -2320,7 +2264,7 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert_received {:prov_tel_text, %{event: :text_delta, turn: 1}}
 
-      # 4. Gemini atom-key extra_body %{generationConfig: %{thinking_config: ...}} prevents duplicate thinkingConfig.
+      # 3. Gemini atom-key extra_body %{generationConfig: %{thinking_config: ...}} prevents duplicate thinkingConfig.
       gem_atom_plug = fn conn ->
         {:ok, raw, conn} = Plug.Conn.read_body(conn)
         send(parent, {:gem_atom_body, Jason.decode!(raw)})
@@ -2355,7 +2299,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       refute Map.has_key?(atom_gen_cfg, "thinkingConfig")
       assert atom_gen_cfg["thinking_config"] == %{"thinkingBudget" => 256}
 
-      # 5. OpenAI Responses: index-only argument delta after header registration must NOT
+      # 4. OpenAI Responses: index-only argument delta after header registration must NOT
       #    duplicate arguments when output_item.done / response.completed arrives.
       idx_only_plug =
         sse_plug(
@@ -2427,7 +2371,7 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert Enum.map_join(idx_deltas, & &1.arguments_delta) == "{\"x\":1}"
 
-      # 6. OpenAI/xAI malformed terminal response.completed whole-item function_call arguments
+      # 5. OpenAI/xAI malformed terminal response.completed whole-item function_call arguments
       #    must NOT emit :tool_call_delta and must still retry on :malformed_reply.
       mal_term_attempts = :atomics.new(1, signed: false)
 
@@ -2500,7 +2444,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert :atomics.get(mal_term_attempts, 1) == 2
       refute Enum.any?(drain_tagged(:mal_term_ev), &(&1.event == :tool_call_delta))
 
-      # 7. Refusal when :on_error middleware raises still preserves accounted stop_reason and usage in :turn_end.
+      # 6. Refusal when :on_error middleware raises still preserves accounted stop_reason and usage in :turn_end.
       {:ok, ref_pid} =
         TestProvider.start_link([
           {:ok,
@@ -2534,7 +2478,7 @@ defmodule Alloy.ReasoningAndEventsTest do
                }
              ] = ref_turn_ends
 
-      # 8. OpenAI/xAI invalid non-string whole-item arguments (nil, [], 42) suppress
+      # 7. OpenAI/xAI invalid non-string whole-item arguments (nil, [], 42) suppress
       #    :tool_call_delta and preserve both retry and fallback eligibility.
       for bad_args <- [nil, [], 42] do
         attempts = :atomics.new(1, signed: false)
@@ -2655,7 +2599,7 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       refute Enum.any?(drain_tagged(:fb_bad_ev), &(&1.event == :tool_call_delta))
 
-      # 9. OpenAI/xAI map-typed arguments (both output_item.done and terminal-only response.completed)
+      # 8. OpenAI/xAI map-typed arguments (both output_item.done and terminal-only response.completed)
       #     are JSON-encoded into :tool_call_delta.
       for include_done? <- [true, false] do
         item = %{
@@ -2714,7 +2658,7 @@ defmodule Alloy.ReasoningAndEventsTest do
         assert Jason.decode!(Enum.map_join(map_deltas, & &1.arguments_delta)) == %{"x" => 1}
       end
 
-      # 10. Throwing from :turn_start still attempts paired :turn_end (status: :error) before propagating.
+      # 9. Throwing from :turn_start still attempts paired :turn_end (status: :error) before propagating.
       {:ok, ts_pid} = TestProvider.start_link([TestProvider.text_response("never")])
 
       assert catch_throw(
@@ -3076,7 +3020,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       refute Enum.any?(drain_tagged(:compat_neg_ev), &(&1.event == :tool_call_delta))
     end
 
-    test "OpenAI Responses preserves output_item.added prefix, handles item_id changes, and reconciles equal complete JSON" do
+    test "OpenAI Responses preserves output_item.added prefix and suppresses mismatched output_index deltas" do
       parent = self()
 
       # 1. OpenAI/xAI: non-empty arguments prefix in output_item.added is preserved once and
@@ -3391,286 +3335,14 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert conflict_deltas
              |> Enum.filter(&(&1.id == "call_1"))
              |> Enum.all?(&(&1.index == 1))
-
-      # 4. OpenAI/xAI: buffered headerless deltas that conflict with authoritative terminal
-      #    arguments (or differ due to map-typed JSON serialization whitespace) are discarded
-      #    before emission so emitted arguments always reconstruct the executed tool input.
-      for {buffered_prefix, final_args} <- [
-            {"{\"x\": ", %{"x" => 1}},
-            {"{\"x\":2}", "{\"x\":1}"}
-          ] do
-        item = %{
-          "type" => "function_call",
-          "id" => "fc_reconcile",
-          "call_id" => "call_reconcile",
-          "name" => "echo",
-          "arguments" => final_args
-        }
-
-        reconcile_plug =
-          sse_plug(
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_reconcile",
-              "output_index" => 0,
-              "delta" => buffered_prefix
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_reconcile",
-                  "status" => "completed",
-                  "output" => [item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        {:ok, %{messages: [rec_msg]}} =
-          OpenAI.stream(
-            [Message.user("hi")],
-            [],
-            %{
-              api_key: "sk-oai",
-              model: "gpt-5.4",
-              req_options: [plug: reconcile_plug],
-              on_event: &send(parent, {:rec_ev, &1})
-            },
-            fn _ -> :ok end
-          )
-
-        assert [%{type: "tool_use", id: "call_reconcile", name: "echo", input: %{"x" => 1}}] =
-                 rec_msg.content
-
-        rec_deltas =
-          drain_tagged(:rec_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Jason.decode!(Enum.map_join(rec_deltas, & &1.arguments_delta)) == %{"x" => 1}
-      end
-
-      # 5. OpenAI/xAI: already-emitted complete JSON with extra whitespace reconciles as equal
-      #     against map-typed completed arguments without emitting duplicate deltas.
-      ws_complete_item = %{
-        "type" => "function_call",
-        "id" => "fc_ws_complete",
-        "call_id" => "call_ws_complete",
-        "name" => "echo",
-        "arguments" => %{"x" => 1}
-      }
-
-      ws_complete_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_ws_complete",
-              "call_id" => "call_ws_complete",
-              "name" => "echo",
-              "arguments" => "{\"x\": 1}"
-            }
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ws_complete",
-                "status" => "completed",
-                "output" => [ws_complete_item],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, %{messages: [ws_complete_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: ws_complete_plug],
-            on_event: &send(parent, {:wsc_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_ws_complete", name: "echo", input: %{"x" => 1}}] =
-               ws_complete_msg.content
-
-      wsc_deltas =
-        drain_tagged(:wsc_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.map_join(wsc_deltas, & &1.arguments_delta) == "{\"x\": 1}"
     end
 
-    test "OpenAI and OpenAICompat reject contradictory tool arguments and conflicting identities" do
+    test "OpenAICompat rejects conflicting tool call id or function name on an existing index" do
       parent = self()
 
-      # 1. OpenAI/xAI: irreconcilable mismatch between already-emitted arguments and completed
-      #     arguments fails with :malformed_reply instead of silently returning mismatched inputs
-      #     (covering .done + .completed, direct .completed, live delta, and empty-string args).
-      for {added_args, live_delta, include_done?, final_args} <- [
-            {"{\"x\":2}", nil, false, "{\"x\":1}"},
-            {"{\"x\":2}", nil, true, %{"x" => 1}},
-            {"{\"x\": ", "2}", false, "{\"x\":1}"},
-            {"{\"x\": ", nil, false, ""}
-          ] do
-        mismatch_item = %{
-          "type" => "function_call",
-          "id" => "fc_mismatch",
-          "call_id" => "call_mismatch",
-          "name" => "echo",
-          "arguments" => final_args
-        }
-
-        delta_chunk =
-          if is_binary(live_delta) do
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_mismatch",
-              "output_index" => 0,
-              "delta" => live_delta
-            })
-          else
-            ""
-          end
-
-        done_chunk =
-          if include_done? do
-            sse_event("response.output_item.done", %{
-              "type" => "response.output_item.done",
-              "output_index" => 0,
-              "item" => mismatch_item
-            })
-          else
-            ""
-          end
-
-        mismatch_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_mismatch",
-                "call_id" => "call_mismatch",
-                "name" => "echo",
-                "arguments" => added_args
-              }
-            }) <>
-              delta_chunk <>
-              done_chunk <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_mismatch",
-                  "status" => "completed",
-                  "output" => [mismatch_item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        assert {:error, %Error{kind: :malformed_reply}} =
-                 OpenAI.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_key: "sk-oai",
-                     model: "gpt-5.4",
-                     req_options: [plug: mismatch_plug],
-                     on_event: &send(parent, {:mm_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        _ = drain_tagged(:mm_ev)
-      end
-
-      # 2. OpenAI/xAI: changed call_id or name on a resolved slot (including when terminal
-      #     item omits optional "id" or falls back from missing "call_id" to item "id") fails
-      #     with :malformed_reply and emits no bogus header for the replacement identity.
-      for terminal_item <- [
-            %{
-              "type" => "function_call",
-              "call_id" => "call_b",
-              "name" => "delete",
-              "arguments" => "{\"x\":1}"
-            },
-            %{
-              "type" => "function_call",
-              "call_id" => "call_a",
-              "name" => "delete",
-              "arguments" => "{\"x\":1}"
-            },
-            %{
-              "type" => "function_call",
-              "id" => "fc_id_check",
-              "call_id" => "call_b",
-              "name" => "read",
-              "arguments" => "{\"x\":1}"
-            },
-            %{
-              "type" => "function_call",
-              "id" => "fc_id_check",
-              "name" => "read",
-              "arguments" => "{\"x\":1}"
-            }
-          ] do
-        id_conflict_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_id_check",
-                "call_id" => "call_a",
-                "name" => "read",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_id_conflict",
-                  "status" => "completed",
-                  "output" => [terminal_item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        assert {:error, %Error{kind: :malformed_reply}} =
-                 OpenAI.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_key: "sk-oai",
-                     model: "gpt-5.4",
-                     req_options: [plug: id_conflict_plug],
-                     on_event: &send(parent, {:idc_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        idc_deltas =
-          drain_tagged(:idc_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Enum.all?(idc_deltas, &(&1.id == "call_a" and &1.name == "read"))
-      end
-
-      # 3. OpenAICompat: conflicting tool call id or function name on an existing index fails
-      #     with :protocol_error instead of splitting one argument document across two identities,
-      #     while identical repeated metadata and omitted/null/empty metadata continue to succeed.
+      # OpenAICompat: conflicting tool call id or function name on an existing index fails
+      # with :protocol_error instead of splitting one argument document across two identities,
+      # while identical repeated metadata and omitted/null/empty metadata continue to succeed.
       for conflicting_tc <- [
             %{"index" => 0, "id" => "call_b", "function" => %{"arguments" => "1}"}},
             %{"index" => 0, "function" => %{"name" => "delete", "arguments" => "1}"}},
@@ -3808,85 +3480,9 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert Enum.all?(ocr_deltas, &(&1.id == "call_a" and &1.name == "read"))
       assert Jason.decode!(Enum.map_join(ocr_deltas, & &1.arguments_delta)) == %{"x" => 1}
-
-      # 4. OpenAI/xAI: changed non-empty item_id on response.completed (whether retaining
-      #     call_id with contradictory args, replacing call_id/name at the same index, or dropping
-      #     a previously emitted call from completed output) fails with :malformed_reply instead
-      #     of bypassing reconciliation and emitting duplicate/invalid concatenated JSON.
-      for completed_output <- [
-            [
-              %{
-                "type" => "function_call",
-                "id" => "fc_b",
-                "call_id" => "call_a",
-                "name" => "read",
-                "arguments" => "{\"x\":2}"
-              }
-            ],
-            [
-              %{
-                "type" => "function_call",
-                "id" => "fc_b",
-                "call_id" => "call_b",
-                "name" => "delete",
-                "arguments" => "{\"x\":2}"
-              }
-            ],
-            [
-              %{
-                "type" => "message",
-                "role" => "assistant",
-                "content" => [%{"type" => "output_text", "text" => "changed my mind"}]
-              }
-            ]
-          ] do
-        changed_id_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_a",
-                "call_id" => "call_a",
-                "name" => "read",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_changed_item_id",
-                  "status" => "completed",
-                  "output" => completed_output,
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        assert {:error, %Error{kind: :malformed_reply}} =
-                 OpenAI.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_key: "sk-oai",
-                     model: "gpt-5.4",
-                     req_options: [plug: changed_id_plug],
-                     on_event: &send(parent, {:cid_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        cid_deltas =
-          drain_tagged(:cid_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Enum.map_join(cid_deltas, & &1.arguments_delta) == "{\"x\":1}"
-      end
     end
 
-    test "overflow recovery suppression, OwnedWorker pre-deadline, item_id rotation, and provider-level on_event" do
+    test "overflow recovery suppression, OwnedWorker pre-deadline, and provider-level on_event" do
       parent = self()
 
       # 1. Context-overflow recovery does NOT retry after streaming deltas (:tool_call_delta)
@@ -3993,151 +3589,7 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert Task.await(owner, 1_000) == :timeout
       refute_received :expired_worker_ran
 
-      # 3. OpenAI/xAI: item_id alias rotation followed by argument deltas and terminal reuse of
-      #     the older item_id reconciles against the single canonical call record (succeeding on
-      #     matching args with no duplicate deltas, failing with :malformed_reply on conflict).
-      alias_conflict_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_old",
-              "call_id" => "call_alias",
-              "name" => "echo",
-              "arguments" => ""
-            }
-          }) <>
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_new",
-                "call_id" => "call_alias",
-                "name" => "echo",
-                "arguments" => ""
-              }
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_new",
-              "output_index" => 0,
-              "delta" => "{\"x\":1}"
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_alias_conflict",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_old",
-                    "call_id" => "call_alias",
-                    "name" => "echo",
-                    "arguments" => "{\"x\":2}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      assert {:error, %Error{kind: :malformed_reply}} =
-               OpenAI.stream(
-                 [Message.user("hi")],
-                 [],
-                 %{
-                   api_key: "sk-oai",
-                   model: "gpt-5.4",
-                   req_options: [plug: alias_conflict_plug],
-                   on_event: &send(parent, {:alias_c_ev, &1})
-                 },
-                 fn _ -> :ok end
-               )
-
-      alias_c_deltas =
-        drain_tagged(:alias_c_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.map_join(alias_c_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      alias_match_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_old",
-              "call_id" => "call_alias_ok",
-              "name" => "echo",
-              "arguments" => ""
-            }
-          }) <>
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_new",
-                "call_id" => "call_alias_ok",
-                "name" => "echo",
-                "arguments" => ""
-              }
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_new",
-              "output_index" => 0,
-              "delta" => "{\"x\":1}"
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_alias_match",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_old",
-                    "call_id" => "call_alias_ok",
-                    "name" => "echo",
-                    "arguments" => "{\"x\":1}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, %{messages: [alias_ok_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: alias_match_plug],
-            on_event: &send(parent, {:alias_ok_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_alias_ok", name: "echo", input: %{"x" => 1}}] =
-               alias_ok_msg.content
-
-      alias_ok_deltas =
-        drain_tagged(:alias_ok_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.map_join(alias_ok_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      # 4. Provider-level :on_event callback (without a top-level :on_event subscriber) still
+      # 3. Provider-level :on_event callback (without a top-level :on_event subscriber) still
       #     propagates chunks_emitted? from Retry to Turn so context-overflow recovery never
       #     starts a second request after emitting deltas.
       provider_cb_reqs = :atomics.new(1, signed: false)
@@ -4348,213 +3800,6 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert [%{turn: 1, payload: %{status: :max_turns}}] =
                Enum.filter(mt_cb_events, &(&1.event == :turn_end))
-    end
-
-    test "OpenAI Responses semantic JSON prefix reconciliation preserves map order, escapes, numbers, and empty terminal" do
-      parent = self()
-
-      # 1. Whitespace-formatted prefix reconciled across output_item.done + response.completed
-      #    (both JSON string and map-typed terminal arguments) without duplicating deltas.
-      for {terminal_args, expected} <- [
-            {~s({"x":1}), %{"x" => 1}},
-            {%{"x" => 1}, %{"x" => 1}}
-          ] do
-        done_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_ws",
-                "call_id" => "call_ws",
-                "name" => "echo",
-                "arguments" => ~s({"x": )
-              }
-            }) <>
-              sse_event("response.output_item.done", %{
-                "type" => "response.output_item.done",
-                "output_index" => 0,
-                "item" => %{
-                  "type" => "function_call",
-                  "id" => "fc_ws",
-                  "call_id" => "call_ws",
-                  "name" => "echo",
-                  "arguments" => terminal_args
-                }
-              }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_ws",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "function_call",
-                      "id" => "fc_ws",
-                      "call_id" => "call_ws",
-                      "name" => "echo",
-                      "arguments" => terminal_args
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        assert {:ok, %{messages: [msg]}} =
-                 OpenAI.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_key: "sk-oai",
-                     model: "gpt-5.4",
-                     req_options: [plug: done_plug],
-                     on_event: &send(parent, {:ws_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        assert [%{type: "tool_use", id: "call_ws", name: "echo", input: ^expected}] = msg.content
-
-        deltas =
-          drain_tagged(:ws_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p.arguments_delta end)
-
-        assert Jason.decode!(Enum.join(deltas)) == expected
-      end
-
-      # 2. Equivalent JSON prefixes (reordered map keys, Unicode/slash/surrogate escapes,
-      #    scientific notation, and `{` with empty terminal `""` -> %{}) reconcile cleanly.
-      reconcile_cases = [
-        {~s({"z":), %{"a" => 1, "z" => 2}, %{"a" => 1, "z" => 2}},
-        {~S({"x":"\u00), %{"x" => "é"}, %{"x" => "é"}},
-        {~S({"x":"a\/), %{"x" => "a/b"}, %{"x" => "a/b"}},
-        {~S({"e":"\uD83D\uDE), %{"e" => "😀"}, %{"e" => "😀"}},
-        {~s({"x":1e), %{"x" => 100}, %{"x" => 100}},
-        {"{", "", %{}}
-      ]
-
-      for {prefix, terminal_args, expected} <- reconcile_cases do
-        plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_sem",
-                "call_id" => "call_sem",
-                "name" => "echo",
-                "arguments" => prefix
-              }
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_sem",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "function_call",
-                      "id" => "fc_sem",
-                      "call_id" => "call_sem",
-                      "name" => "echo",
-                      "arguments" => terminal_args
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        assert {:ok, %{messages: [msg]}} =
-                 OpenAI.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_key: "sk-oai",
-                     model: "gpt-5.4",
-                     req_options: [plug: plug],
-                     on_event: &send(parent, {:sem_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        assert [%{type: "tool_use", id: "call_sem", name: "echo", input: ^expected}] = msg.content
-
-        deltas =
-          drain_tagged(:sem_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p.arguments_delta end)
-
-        assert Jason.decode!(Enum.join(deltas)) == expected
-      end
-
-      # 3. Mismatched partial prefix against map-typed terminal fails closed with :malformed_reply
-      #    when subscribed, while unsubscribed callers accept authoritative terminal arguments.
-      bad_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_bad_map",
-              "call_id" => "call_bad_map",
-              "name" => "echo",
-              "arguments" => ~s({"z":99,)
-            }
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_bad_map",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_bad_map",
-                    "call_id" => "call_bad_map",
-                    "name" => "echo",
-                    "arguments" => %{"a" => 1, "z" => 2}
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      assert {:error, %Alloy.Provider.Error{kind: :malformed_reply}} =
-               OpenAI.stream(
-                 [Message.user("hi")],
-                 [],
-                 %{
-                   api_key: "sk-oai",
-                   model: "gpt-5.4",
-                   req_options: [plug: bad_plug],
-                   on_event: fn _ -> :ok end
-                 },
-                 fn _ -> :ok end
-               )
-
-      assert {:ok,
-              %{
-                messages: [
-                  %Message{
-                    content: [
-                      %{type: "tool_use", id: "call_bad_map", input: %{"a" => 1, "z" => 2}}
-                    ]
-                  }
-                ]
-              }} =
-               OpenAI.stream(
-                 [Message.user("hi")],
-                 [],
-                 %{api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: bad_plug]},
-                 fn _ -> :ok end
-               )
     end
   end
 
