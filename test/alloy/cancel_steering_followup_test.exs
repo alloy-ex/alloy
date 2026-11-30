@@ -1747,7 +1747,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
       end
     end
 
-    test "is not polled on :max_tokens, :stop_after_tool, refusals, or pending :until_tool, and sanitizes errors" do
+    test "is not polled on :max_tokens, :stop_after_tool, refusals, or pending :until_tool" do
       parent = self()
 
       # 1. Not polled on :max_tokens
@@ -1868,8 +1868,10 @@ defmodule Alloy.CancelSteeringFollowUpTest do
 
       refute_received {:follow_up_until_turn, 1}
       assert_received {:follow_up_until_turn, 3}
+    end
 
-      # 5. Invalid returns, malformed block lists, unpaired tool blocks, and exceptions in :follow_up are sanitized
+    test "validates and sanitizes :follow_up callback returns, paired tool messages, and media blocks" do
+      # 1. Invalid returns, malformed block lists, unpaired tool blocks, and exceptions in :follow_up are sanitized
       for bad_fu <- [
             fn _ -> %{secret: "sk-fu-secret"} end,
             fn _ -> [%Message{role: :system, content: "bad role"}] end,
@@ -1981,7 +1983,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
         end
       end
 
-      # 6. Valid paired messages in :follow_up succeed and preserve Transcript.validate/1 == :ok
+      # 2. Valid paired messages in :follow_up succeed and preserve Transcript.validate/1 == :ok
       {:ok, pid_fu_pair} =
         TestProvider.start_link([
           TestProvider.text_response("turn 1"),
@@ -2013,7 +2015,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
 
       assert :ok == Transcript.validate(fu_pair_res.messages)
 
-      # 7. Valid audio and video blocks in :follow_up succeed
+      # 3. Valid audio and video blocks in :follow_up succeed
       {:ok, pid_fu_av} =
         TestProvider.start_link([
           TestProvider.text_response("turn 1"),

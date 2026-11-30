@@ -1194,331 +1194,9 @@ defmodule Alloy.ReasoningAndEventsTest do
       end
     end
 
-    test "subscriber-aware chunks_emitted?, OpenAI malformed tool header validation, and terminal :turn_end limits" do
+    test "Executor gates :on_tool_update on subscriber and closes alias against surviving child spammers" do
       parent = self()
 
-      # 1. Without :on_event subscriber, a transient failure after a tool_call_delta still retries.
-      attempts = :atomics.new(1, signed: false)
-
-      flaky_oai_plug = fn conn ->
-        n = :atomics.add_get(attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "id" => "fc_1",
-                "call_id" => "call_1",
-                "type" => "function_call",
-                "name" => "echo",
-                "arguments" => ""
-              }
-            }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "status" => "failed",
-                  "error" => %{"code" => "server_error", "message" => "transient"}
-                }
-              })
-          else
-            sse_event("response.output_text.delta", %{
-              "type" => "response.output_text.delta",
-              "delta" => "recovered"
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_ok",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "message",
-                      "role" => "assistant",
-                      "content" => [%{"type" => "output_text", "text" => "recovered"}]
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "recovered"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: flaky_oai_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0
-               )
-
-      assert :atomics.get(attempts, 1) == 2
-
-      # 2. Malformed OpenAI function_call header does NOT emit :tool_call_delta and still retries
-      #    even when :on_event IS subscribed.
-      bad_attempts = :atomics.new(1, signed: false)
-
-      malformed_oai_plug = fn conn ->
-        n = :atomics.add_get(bad_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => -2,
-              "item" => %{
-                "id" => %{},
-                "type" => "function_call",
-                "name" => []
-              }
-            }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "status" => "failed",
-                  "error" => %{"code" => "server_error", "message" => "transient"}
-                }
-              })
-          else
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ok2",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "clean"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "clean"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: malformed_oai_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:mal_ev, &1})
-               )
-
-      assert :atomics.get(bad_attempts, 1) == 2
-      mal_events = drain_tagged(:mal_ev)
-      refute Enum.any?(mal_events, &(&1.event == :tool_call_delta))
-      assert Enum.any?(mal_events, &(&1.event == :turn_start))
-      assert Enum.any?(mal_events, &(&1.event == :turn_end and &1.payload.status == :completed))
-
-      # 3. max_turns: 1 reports final :turn_end status :max_turns (not :running).
-      {:ok, max_pid} =
-        TestProvider.start_link([
-          TestProvider.tool_use_response([%{id: "t1", name: "echo", input: %{"text" => "hi"}}])
-        ])
-
-      assert {:ok, max_res} =
-               Alloy.run("loop",
-                 provider: {TestProvider, agent_pid: max_pid},
-                 tools: [Alloy.Test.EchoTool],
-                 max_turns: 1,
-                 on_event: &send(parent, {:max_ev, &1})
-               )
-
-      assert max_res.status == :max_turns
-      max_events = drain_tagged(:max_ev)
-
-      assert [%{event: :turn_end, payload: %{status: :max_turns}}] =
-               Enum.filter(max_events, &(&1.event == :turn_end))
-
-      # 4. Exception during turn still emits paired :turn_end (status: :error) before re-raising.
-      {:ok, err_pid} = TestProvider.start_link([TestProvider.text_response("never")])
-
-      assert_raise RuntimeError, "turn_exploded", fn ->
-        Alloy.run("boom",
-          provider: {TestProvider, agent_pid: err_pid},
-          middleware: [RaiseBeforeCompletionMiddleware],
-          on_event: &send(parent, {:boom_ev, &1})
-        )
-      end
-
-      boom_events = drain_tagged(:boom_ev)
-      assert Enum.any?(boom_events, &(&1.event == :turn_start and &1.turn == 1))
-      assert Enum.any?(boom_events, &(&1.event == :turn_end and &1.payload.status == :error))
-
-      # 5. Post-response exception (:after_completion) preserves accounted stop_reason and usage.
-      {:ok, post_err_pid} =
-        TestProvider.start_link([
-          {:ok,
-           %{
-             stop_reason: :end_turn,
-             messages: [Message.assistant("done")],
-             usage: %{input_tokens: 7, output_tokens: 3}
-           }}
-        ])
-
-      assert_raise RuntimeError, "after_completion_boom", fn ->
-        Alloy.run("go",
-          provider: {TestProvider, agent_pid: post_err_pid},
-          middleware: [RaiseAfterCompletionMiddleware],
-          on_event: &send(parent, {:post_boom_ev, &1})
-        )
-      end
-
-      post_boom_events = drain_tagged(:post_boom_ev)
-
-      assert [
-               %{
-                 event: :turn_end,
-                 payload: %{
-                   turn: 1,
-                   status: :error,
-                   stop_reason: :end_turn,
-                   usage: %Alloy.Usage{input_tokens: 7, output_tokens: 3}
-                 }
-               }
-             ] = Enum.filter(post_boom_events, &(&1.event == :turn_end))
-    end
-
-    test "OpenAI malformed interim tool header with valid response.completed succeeds; OpenAICompat malformed id suppresses delta and retries" do
-      parent = self()
-
-      # 1. OpenAI Responses: malformed interim function_call header + valid response.completed
-      #    must succeed (with or without :on_event) without emitting invalid :tool_call_delta.
-      quirky_oai_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => -1,
-            "item" => %{"id" => %{}, "type" => "function_call", "name" => ""}
-          }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "output_index" => -1,
-              "delta" => "{}"
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_quirky",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "still valid"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 2, "output_tokens" => 2}
-              }
-            })
-        )
-
-      assert {:ok, %{text: "still valid"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: quirky_oai_plug]},
-                 on_event: &send(parent, {:quirky_ev, &1})
-               )
-
-      quirky_events = drain_tagged(:quirky_ev)
-      refute Enum.any?(quirky_events, &(&1.event == :tool_call_delta))
-
-      assert {:ok, %{text: "still valid"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: quirky_oai_plug]}
-               )
-
-      # 2. Chat Completions (OpenAIStream): malformed non-string id in tool header must NOT emit
-      #    an invalid :tool_call_delta and must still retry on subsequent transient server_error.
-      compat_attempts = :atomics.new(1, signed: false)
-
-      flaky_compat_plug = fn conn ->
-        n = :atomics.add_get(compat_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            "data: " <>
-              Jason.encode!(%{
-                "choices" => [
-                  %{
-                    "index" => 0,
-                    "delta" => %{
-                      "tool_calls" => [
-                        %{
-                          "index" => 0,
-                          "id" => %{},
-                          "function" => %{"name" => "echo", "arguments" => ""}
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }) <>
-              "\n\n" <>
-              "data: " <>
-              Jason.encode!(%{
-                "error" => %{"type" => "server_error", "message" => "transient"}
-              }) <> "\n\n"
-          else
-            "data: " <>
-              Jason.encode!(%{
-                "choices" => [
-                  %{"index" => 0, "delta" => %{"content" => "recovered"}, "finish_reason" => nil}
-                ]
-              }) <>
-              "\n\n" <>
-              "data: " <>
-              Jason.encode!(%{
-                "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}],
-                "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
-              }) <> "\n\ndata: [DONE]\n\n"
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "recovered"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAICompat,
-                    api_url: "https://compat.example/v1",
-                    api_key: "sk-compat",
-                    model: "qwen3",
-                    req_options: [plug: flaky_compat_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:compat_ev, &1})
-               )
-
-      assert :atomics.get(compat_attempts, 1) == 2
-      compat_events = drain_tagged(:compat_ev)
-      refute Enum.any?(compat_events, &(&1.event == :tool_call_delta))
-    end
-
-    test "Executor closes per-call update alias before draining sustained child producers and gates :on_tool_update on subscriber" do
-      parent = self()
-
-      # 1. Without :on_event subscriber, :on_tool_update is not injected into tool context.
       no_sub_tool = %Inline{
         name: "check_ctx",
         description: "Checks on_tool_update presence",
@@ -1540,8 +1218,6 @@ defmodule Alloy.ReasoningAndEventsTest do
 
       assert_received {:has_update_cb, false}
 
-      # 2. A surviving child process spamming on_tool_update every 5ms after tool return
-      #    cannot keep finish/3 or the run alive indefinitely.
       stop_spammer = :atomics.new(1, signed: false)
 
       spammer_tool = %Inline{
@@ -1607,267 +1283,9 @@ defmodule Alloy.ReasoningAndEventsTest do
       Process.exit(child_pid, :kill)
     end
 
-    test "State.prepare(reasoning: ...) preserves provider_state and provider_response_metadata" do
-      state =
-        State.init(Config.from_opts(provider: {Anthropic, api_key: "sk-ant", reasoning: :high}))
-
-      state = %{
-        state
-        | provider_state: %{container_id: "cntr_123"},
-          provider_response_metadata: %{model_version: "claude-sonnet-4-6"}
-      }
-
-      updated = State.prepare(state, reasoning: :off)
-      assert updated.config.reasoning == %{effort: :off, display: nil}
-      assert updated.provider_state == %{container_id: "cntr_123"}
-      assert updated.provider_response_metadata == %{model_version: "claude-sonnet-4-6"}
-    end
-
-    test "provider header correlation, retry suppression, and burst timeout priority" do
+    test "Executor prioritizes terminal timeout over a burst of queued :tool_update chunks" do
       parent = self()
 
-      # 1. OpenAI: rejected header (empty name, valid item.id) + subsequent argument delta
-      #    must NOT bypass suppression and must still retry on response.failed.
-      rej_attempts = :atomics.new(1, signed: false)
-
-      rej_oai_plug = fn conn ->
-        n = :atomics.add_get(rej_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "id" => "fc_bad",
-                "call_id" => "call_bad",
-                "type" => "function_call",
-                "name" => ""
-              }
-            }) <>
-              sse_event("response.function_call_arguments.delta", %{
-                "type" => "response.function_call_arguments.delta",
-                "output_index" => 0,
-                "item_id" => "fc_bad",
-                "delta" => "{\"text\":\"hi\"}"
-              }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "status" => "failed",
-                  "error" => %{"code" => "server_error", "message" => "transient"}
-                }
-              })
-          else
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ok3",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "retried ok"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "retried ok"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: rej_oai_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:rej_ev, &1})
-               )
-
-      assert :atomics.get(rej_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:rej_ev), &(&1.event == :tool_call_delta))
-
-      # 2. OpenAI: headerless function_call_arguments.delta with item_id "fc_1" followed by
-      #    response.completed with call_id "call_1" must correlate using "call_1" (never "fc_1").
-      headerless_plug =
-        sse_plug(
-          sse_event("response.function_call_arguments.delta", %{
-            "type" => "response.function_call_arguments.delta",
-            "output_index" => 0,
-            "item_id" => "fc_1",
-            "delta" => "{\"text\":\"hello\"}"
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_hl",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_1",
-                    "call_id" => "call_1",
-                    "name" => "echo",
-                    "arguments" => "{\"text\":\"hello\"}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 2, "output_tokens" => 2}
-              }
-            })
-        )
-
-      {:ok, %{messages: [assistant_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: headerless_plug],
-            on_event: &send(parent, {:hl_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"text" => "hello"}}] =
-               assistant_msg.content
-
-      hl_deltas =
-        drain_tagged(:hl_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.all?(hl_deltas, &(&1.id == "call_1" and &1.name == "echo"))
-      assert Enum.any?(hl_deltas, &(&1.arguments_delta == "{\"text\":\"hello\"}"))
-
-      # 3. Anthropic: empty tool_use id suppresses :tool_call_delta and still retries on overloaded_error.
-      ant_attempts = :atomics.new(1, signed: false)
-
-      ant_empty_id_plug = fn conn ->
-        n = :atomics.add_get(ant_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("message_start", %{
-              "type" => "message_start",
-              "message" => %{
-                "id" => "m1",
-                "role" => "assistant",
-                "usage" => %{"input_tokens" => 1}
-              }
-            }) <>
-              sse_event("content_block_start", %{
-                "type" => "content_block_start",
-                "index" => 0,
-                "content_block" => %{
-                  "type" => "tool_use",
-                  "id" => "",
-                  "name" => "echo",
-                  "input" => %{}
-                }
-              }) <>
-              sse_event("content_block_delta", %{
-                "type" => "content_block_delta",
-                "index" => 0,
-                "delta" => %{"type" => "input_json_delta", "partial_json" => "{\"text\":\"x\"}"}
-              }) <>
-              sse_event("error", %{
-                "type" => "error",
-                "error" => %{"type" => "overloaded_error", "message" => "busy"}
-              })
-          else
-            sse_event("message_start", %{
-              "type" => "message_start",
-              "message" => %{
-                "id" => "m2",
-                "role" => "assistant",
-                "usage" => %{"input_tokens" => 1}
-              }
-            }) <>
-              sse_event("content_block_start", %{
-                "type" => "content_block_start",
-                "index" => 0,
-                "content_block" => %{"type" => "text", "text" => ""}
-              }) <>
-              sse_event("content_block_delta", %{
-                "type" => "content_block_delta",
-                "index" => 0,
-                "delta" => %{"type" => "text_delta", "text" => "recovered"}
-              }) <>
-              sse_event("content_block_stop", %{"type" => "content_block_stop", "index" => 0}) <>
-              sse_event("message_delta", %{
-                "type" => "message_delta",
-                "delta" => %{"stop_reason" => "end_turn"},
-                "usage" => %{"output_tokens" => 1}
-              }) <>
-              sse_event("message_stop", %{"type" => "message_stop"})
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "recovered"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {Anthropic,
-                    api_key: "sk-ant",
-                    model: "claude-sonnet-4-6",
-                    req_options: [plug: ant_empty_id_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:ant_bad_ev, &1})
-               )
-
-      assert :atomics.get(ant_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:ant_bad_ev), &(&1.event == :tool_call_delta))
-
-      # 4. Gemini extra_body["generationConfig"]["thinking_config"] prevents duplicate thinkingConfig.
-      gem_capture = fn conn ->
-        {:ok, raw, conn} = Plug.Conn.read_body(conn)
-        send(parent, {:gem_body, Jason.decode!(raw)})
-
-        conn
-        |> Plug.Conn.put_resp_content_type("application/json")
-        |> Plug.Conn.send_resp(
-          200,
-          Jason.encode!(%{
-            "candidates" => [
-              %{"content" => %{"parts" => [%{"text" => "ok"}]}, "finishReason" => "STOP"}
-            ],
-            "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-          })
-        )
-      end
-
-      assert {:ok, _} =
-               Gemini.complete(
-                 [Message.user("hi")],
-                 [],
-                 %{
-                   api_key: "sk-gem",
-                   model: "gemini-2.5-flash",
-                   reasoning: :high,
-                   extra_body: %{
-                     "generationConfig" => %{"thinking_config" => %{"thinkingBudget" => 512}}
-                   },
-                   req_options: [plug: gem_capture]
-                 }
-               )
-
-      assert_received {:gem_body, %{"generationConfig" => gem_gen_cfg}}
-      refute Map.has_key?(gem_gen_cfg, "thinkingConfig")
-      assert gem_gen_cfg["thinking_config"] == %{"thinkingBudget" => 512}
-
-      # 5. Executor prioritizes terminal timeout over a burst of 150 queued updates with slow :on_event.
       burst_tool = %Inline{
         name: "burst",
         description: "Emits 150 updates then hangs",
@@ -1904,762 +1322,112 @@ defmodule Alloy.ReasoningAndEventsTest do
                  end
                )
 
-      burst_elapsed = System.monotonic_time(:millisecond) - burst_started
-      assert burst_elapsed < 350
-      burst_updates = Enum.filter(drain_tagged(:burst_ev), &(&1.event == :tool_update))
-      assert length(burst_updates) < 50
-
-      # 6. Unsubscribed Alloy.stream/3 still fires [:alloy, :event] :text_delta telemetry.
-      tel_handler = "slice2-text-delta-#{inspect(make_ref())}"
-
-      :telemetry.attach(
-        tel_handler,
-        [:alloy, :event],
-        fn _ev, _m, meta, _ ->
-          if self() == parent and meta.event == :text_delta do
-            send(parent, {:tel_text_delta, meta})
-          end
-        end,
-        nil
-      )
-
-      on_exit(fn -> :telemetry.detach(tel_handler) end)
-
-      ok_oai_plug =
-        sse_plug(
-          sse_event("response.output_text.delta", %{
-            "type" => "response.output_text.delta",
-            "delta" => "hello"
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_tel",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "hello"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      assert {:ok, %{text: "hello"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: ok_oai_plug]}
-               )
-
-      assert_received {:tel_text_delta, %{event: :text_delta, turn: 1}}
+      assert System.monotonic_time(:millisecond) - burst_started < 350
+      assert length(Enum.filter(drain_tagged(:burst_ev), &(&1.event == :tool_update))) < 50
     end
 
-    test "late call_id resolution, multi-call terminal catch-up, and Chat Completions prefix preservation" do
+    test "OwnedWorker enforces pre-expired deadline before running worker function" do
       parent = self()
+      expired_deadline = System.monotonic_time(:millisecond) - 1
 
-      # 1. OpenAI Responses: output_item.added without call_id skips interim deltas until
-      #    response.completed resolves call_id (never emitting item_id "fc_1"), and retries
-      #    if response.failed arrives first.
-      late_id_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{"id" => "fc_1", "type" => "function_call", "name" => "echo"}
-          }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "output_index" => 0,
-              "delta" => "{\"x\":"
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_1",
-              "delta" => "1}"
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_late",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_1",
-                    "call_id" => "call_1",
-                    "name" => "echo",
-                    "arguments" => "{\"x\":1}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
+      owner =
+        Alloy.OwnedWorker.start(expired_deadline, fn ->
+          send(parent, :expired_worker_ran)
+          :unexpected
+        end)
 
-      {:ok, %{messages: [late_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: late_id_plug],
-            on_event: &send(parent, {:late_id_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"x" => 1}}] =
-               late_msg.content
-
-      late_deltas =
-        drain_tagged(:late_id_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.all?(late_deltas, &(&1.id == "call_1" and &1.name == "echo"))
-      assert Enum.map_join(late_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      # Failure before call_id resolution must not set chunks_emitted? and must still retry.
-      late_fail_attempts = :atomics.new(1, signed: false)
-
-      late_fail_plug = fn conn ->
-        n = :atomics.add_get(late_fail_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{"id" => "fc_retry", "type" => "function_call", "name" => "echo"}
-            }) <>
-              sse_event("response.function_call_arguments.delta", %{
-                "type" => "response.function_call_arguments.delta",
-                "item_id" => "fc_retry",
-                "delta" => "{\"x\":1}"
-              }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "status" => "failed",
-                  "error" => %{"code" => "server_error", "message" => "transient"}
-                }
-              })
-          else
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ok_late",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "recovered late"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "recovered late"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: late_fail_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:late_fail_ev, &1})
-               )
-
-      assert :atomics.get(late_fail_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:late_fail_ev), &(&1.event == :tool_call_delta))
-
-      # 2. Chat Completions (OpenAIStream): argument prefix before complete header is preserved
-      #    and concatenated emitted arguments match the final decoded tool input.
-      prefix_compat_plug =
-        sse_plug(
-          "data: " <>
-            Jason.encode!(%{
-              "choices" => [
-                %{
-                  "index" => 0,
-                  "delta" => %{
-                    "tool_calls" => [
-                      %{"index" => 0, "function" => %{"arguments" => "{\"x\":"}}
-                    ]
-                  }
-                }
-              ]
-            }) <>
-            "\n\n" <>
-            "data: " <>
-            Jason.encode!(%{
-              "choices" => [
-                %{
-                  "index" => 0,
-                  "delta" => %{
-                    "tool_calls" => [
-                      %{
-                        "index" => 0,
-                        "id" => "call_pref",
-                        "function" => %{"name" => "echo", "arguments" => "1}"}
-                      }
-                    ]
-                  }
-                }
-              ]
-            }) <>
-            "\n\n" <>
-            "data: " <>
-            Jason.encode!(%{
-              "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "tool_calls"}],
-              "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
-            }) <> "\n\ndata: [DONE]\n\n"
-        )
-
-      {:ok, %{messages: [pref_msg]}} =
-        OpenAICompat.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_url: "https://compat.example/v1",
-            api_key: "sk-compat",
-            model: "qwen3",
-            req_options: [plug: prefix_compat_plug],
-            on_event: &send(parent, {:pref_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_pref", name: "echo", input: %{"x" => 1}}] =
-               pref_msg.content
-
-      pref_deltas =
-        drain_tagged(:pref_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.all?(pref_deltas, &(&1.id == "call_pref" and &1.name == "echo"))
-      assert Enum.map_join(pref_deltas, & &1.arguments_delta) == "{\"x\":1}"
+      assert Task.await(owner, 1_000) == :timeout
+      refute_received :expired_worker_ran
     end
 
-    test "whole-item Responses tool call args, provider-level on_event telemetry, and atom-key Gemini extra_body" do
+    test "State.prepare(reasoning: ...) preserves provider_state and provider_response_metadata" do
+      state =
+        State.init(Config.from_opts(provider: {Anthropic, api_key: "sk-ant", reasoning: :high}))
+
+      state = %{
+        state
+        | provider_state: %{container_id: "cntr_123"},
+          provider_response_metadata: %{model_version: "claude-sonnet-4-6"}
+      }
+
+      updated = State.prepare(state, reasoning: :off)
+      assert updated.config.reasoning == %{effort: :off, display: nil}
+      assert updated.provider_state == %{container_id: "cntr_123"}
+      assert updated.provider_response_metadata == %{model_version: "claude-sonnet-4-6"}
+    end
+
+    test "max_turns: 1 emits final :turn_end with :max_turns status" do
       parent = self()
 
-      # 1. Whole-item Responses function_call (xAI style, zero function_call_arguments.delta events)
-      #    still delivers full arguments via :tool_call_delta.
-      whole_item_plug =
-        sse_plug(
-          sse_event("response.output_item.done", %{
-            "type" => "response.output_item.done",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_xai",
-              "call_id" => "call_xai",
-              "name" => "echo",
-              "arguments" => "{\"text\":\"whole\"}"
-            }
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_xai",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_xai",
-                    "call_id" => "call_xai",
-                    "name" => "echo",
-                    "arguments" => "{\"text\":\"whole\"}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, %{messages: [xai_msg]}} =
-        XAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-xai",
-            model: "grok-3",
-            req_options: [plug: whole_item_plug],
-            on_event: &send(parent, {:xai_whole_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_xai", name: "echo", input: %{"text" => "whole"}}] =
-               xai_msg.content
-
-      xai_deltas =
-        drain_tagged(:xai_whole_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.all?(xai_deltas, &(&1.id == "call_xai" and &1.name == "echo"))
-      assert Enum.map_join(xai_deltas, & &1.arguments_delta) == "{\"text\":\"whole\"}"
-
-      # 2. Provider-level :on_event without top-level :on_event still emits [:alloy, :event] :text_delta telemetry.
-      tel_id = "slice2-provider-on-event-tel-#{inspect(make_ref())}"
-
-      :telemetry.attach(
-        tel_id,
-        [:alloy, :event],
-        fn _ev, _m, meta, _ ->
-          if self() == parent and meta.event == :text_delta do
-            send(parent, {:prov_tel_text, meta})
-          end
-        end,
-        nil
-      )
-
-      on_exit(fn -> :telemetry.detach(tel_id) end)
-
-      text_plug =
-        sse_plug(
-          sse_event("response.output_text.delta", %{
-            "type" => "response.output_text.delta",
-            "delta" => "hello"
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ptel",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "hello"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      assert {:ok, %{text: "hello"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai",
-                    model: "gpt-5.4",
-                    on_event: fn _ev -> :ok end,
-                    req_options: [plug: text_plug]}
-               )
-
-      assert_received {:prov_tel_text, %{event: :text_delta, turn: 1}}
-
-      # 3. Gemini atom-key extra_body %{generationConfig: %{thinking_config: ...}} prevents duplicate thinkingConfig.
-      gem_atom_plug = fn conn ->
-        {:ok, raw, conn} = Plug.Conn.read_body(conn)
-        send(parent, {:gem_atom_body, Jason.decode!(raw)})
-
-        conn
-        |> Plug.Conn.put_resp_content_type("application/json")
-        |> Plug.Conn.send_resp(
-          200,
-          Jason.encode!(%{
-            "candidates" => [
-              %{"content" => %{"parts" => [%{"text" => "ok"}]}, "finishReason" => "STOP"}
-            ],
-            "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-          })
-        )
-      end
-
-      assert {:ok, _} =
-               Gemini.complete(
-                 [Message.user("hi")],
-                 [],
-                 %{
-                   api_key: "sk-gem",
-                   model: "gemini-2.5-flash",
-                   reasoning: :high,
-                   extra_body: %{generationConfig: %{thinking_config: %{thinkingBudget: 256}}},
-                   req_options: [plug: gem_atom_plug]
-                 }
-               )
-
-      assert_received {:gem_atom_body, %{"generationConfig" => atom_gen_cfg}}
-      refute Map.has_key?(atom_gen_cfg, "thinkingConfig")
-      assert atom_gen_cfg["thinking_config"] == %{"thinkingBudget" => 256}
-
-      # 4. OpenAI Responses: index-only argument delta after header registration must NOT
-      #    duplicate arguments when output_item.done / response.completed arrives.
-      idx_only_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_idx",
-              "call_id" => "call_idx",
-              "name" => "echo"
-            }
-          }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "output_index" => 0,
-              "delta" => "{\"x\":1}"
-            }) <>
-            sse_event("response.output_item.done", %{
-              "type" => "response.output_item.done",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_idx",
-                "call_id" => "call_idx",
-                "name" => "echo",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_idx",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_idx",
-                    "call_id" => "call_idx",
-                    "name" => "echo",
-                    "arguments" => "{\"x\":1}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, %{messages: [idx_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: idx_only_plug],
-            on_event: &send(parent, {:idx_only_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_idx", name: "echo", input: %{"x" => 1}}] =
-               idx_msg.content
-
-      idx_deltas =
-        drain_tagged(:idx_only_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.map_join(idx_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      # 5. OpenAI/xAI malformed terminal response.completed whole-item function_call arguments
-      #    must NOT emit :tool_call_delta and must still retry on :malformed_reply.
-      mal_term_attempts = :atomics.new(1, signed: false)
-
-      mal_term_plug = fn conn ->
-        n = :atomics.add_get(mal_term_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("response.output_item.done", %{
-              "type" => "response.output_item.done",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_bad_term",
-                "call_id" => "call_bad_term",
-                "name" => "echo",
-                "arguments" => "{bad"
-              }
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_bad_term",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "function_call",
-                      "id" => "fc_bad_term",
-                      "call_id" => "call_bad_term",
-                      "name" => "echo",
-                      "arguments" => "{bad"
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          else
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_ok_term",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "message",
-                    "role" => "assistant",
-                    "content" => [%{"type" => "output_text", "text" => "recovered term"}]
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "recovered term"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: mal_term_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:mal_term_ev, &1})
-               )
-
-      assert :atomics.get(mal_term_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:mal_term_ev), &(&1.event == :tool_call_delta))
-
-      # 6. Refusal when :on_error middleware raises still preserves accounted stop_reason and usage in :turn_end.
-      {:ok, ref_pid} =
+      {:ok, max_pid} =
         TestProvider.start_link([
-          {:ok,
-           %{
-             stop_reason: :refusal,
-             messages: [],
-             usage: %{input_tokens: 7, output_tokens: 3}
-           }}
+          TestProvider.tool_use_response([%{id: "t1", name: "echo", input: %{"text" => "hi"}}])
         ])
 
-      assert_raise RuntimeError, "on_error_boom", fn ->
-        Alloy.run("go",
-          provider: {TestProvider, agent_pid: ref_pid},
-          middleware: [RaiseOnErrorMiddleware],
-          on_event: &send(parent, {:ref_err_ev, &1})
-        )
-      end
-
-      ref_turn_ends =
-        drain_tagged(:ref_err_ev)
-        |> Enum.filter(&(&1.event == :turn_end))
-
-      assert [
-               %{
-                 payload: %{
-                   turn: 1,
-                   status: :error,
-                   stop_reason: :refusal,
-                   usage: %Usage{input_tokens: 7, output_tokens: 3}
-                 }
-               }
-             ] = ref_turn_ends
-
-      # 7. OpenAI/xAI invalid non-string whole-item arguments (nil, [], 42) suppress
-      #    :tool_call_delta and preserve both retry and fallback eligibility.
-      for bad_args <- [nil, [], 42] do
-        attempts = :atomics.new(1, signed: false)
-
-        bad_type_plug = fn conn ->
-          n = :atomics.add_get(attempts, 1, 1)
-
-          sse =
-            if n == 1 do
-              sse_event("response.output_item.done", %{
-                "type" => "response.output_item.done",
-                "output_index" => 0,
-                "item" => %{
-                  "type" => "function_call",
-                  "id" => "fc_bad_type",
-                  "call_id" => "call_bad_type",
-                  "name" => "echo",
-                  "arguments" => bad_args
-                }
-              }) <>
-                sse_event("response.completed", %{
-                  "type" => "response.completed",
-                  "response" => %{
-                    "id" => "resp_bt",
-                    "status" => "completed",
-                    "output" => [
-                      %{
-                        "type" => "function_call",
-                        "id" => "fc_bad_type",
-                        "call_id" => "call_bad_type",
-                        "name" => "echo",
-                        "arguments" => bad_args
-                      }
-                    ],
-                    "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                  }
-                })
-            else
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_bt_ok",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "message",
-                      "role" => "assistant",
-                      "content" => [%{"type" => "output_text", "text" => "ok after bad type"}]
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-            end
-
-          conn
-          |> Plug.Conn.put_resp_content_type("text/event-stream")
-          |> Plug.Conn.send_resp(200, sse)
-        end
-
-        assert {:ok, %{text: "ok after bad type"}} =
-                 Alloy.stream("hi", fn _ -> :ok end,
-                   provider:
-                     {OpenAI,
-                      api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: bad_type_plug]},
-                   max_retries: 1,
-                   retry_backoff_ms: 0,
-                   on_event: &send(parent, {:bad_type_ev, &1})
-                 )
-
-        assert :atomics.get(attempts, 1) == 2
-        refute Enum.any?(drain_tagged(:bad_type_ev), &(&1.event == :tool_call_delta))
-      end
-
-      # Also verify fallback eligibility when primary returns malformed non-string arguments with max_retries: 0.
-      fb_bad_plug =
-        sse_plug(
-          sse_event("response.output_item.done", %{
-            "type" => "response.output_item.done",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_fb",
-              "call_id" => "call_fb",
-              "name" => "echo",
-              "arguments" => nil
-            }
-          }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_fb_bad",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_fb",
-                    "call_id" => "call_fb",
-                    "name" => "echo",
-                    "arguments" => nil
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, fb_pid} = TestProvider.start_link([TestProvider.text_response("from fallback")])
-
-      assert {:ok, %{text: "from fallback"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: fb_bad_plug]},
-                 fallback_providers: [{TestProvider, agent_pid: fb_pid}],
-                 max_retries: 0,
-                 on_event: &send(parent, {:fb_bad_ev, &1})
+      assert {:ok, %{status: :max_turns}} =
+               Alloy.run("loop",
+                 provider: {TestProvider, agent_pid: max_pid},
+                 tools: [EchoTool],
+                 max_turns: 1,
+                 on_event: &send(parent, {:max_ev, &1})
                )
 
-      refute Enum.any?(drain_tagged(:fb_bad_ev), &(&1.event == :tool_call_delta))
+      assert [%{event: :turn_end, payload: %{status: :max_turns}}] =
+               Enum.filter(drain_tagged(:max_ev), &(&1.event == :turn_end))
+    end
 
-      # 8. OpenAI/xAI map-typed arguments (both output_item.done and terminal-only response.completed)
-      #     are JSON-encoded into :tool_call_delta.
-      for include_done? <- [true, false] do
-        item = %{
-          "type" => "function_call",
-          "id" => "fc_map",
-          "call_id" => "call_map",
-          "name" => "echo",
-          "arguments" => %{"x" => 1}
-        }
+    test "exceptions and throws during a turn emit paired :turn_end and preserve accounted usage" do
+      parent = self()
 
-        done_chunk =
-          if include_done?,
-            do:
-              sse_event("response.output_item.done", %{
-                "type" => "response.output_item.done",
-                "output_index" => 0,
-                "item" => item
-              }),
-            else: ""
+      # Pre-response exception
+      {:ok, err_pid} = TestProvider.start_link([TestProvider.text_response("never")])
 
-        map_args_plug =
-          sse_plug(
-            done_chunk <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_map",
-                  "status" => "completed",
-                  "output" => [item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        {:ok, %{messages: [map_msg]}} =
-          OpenAI.stream(
-            [Message.user("hi")],
-            [],
-            %{
-              api_key: "sk-oai",
-              model: "gpt-5.4",
-              req_options: [plug: map_args_plug],
-              on_event: &send(parent, {:map_args_ev, &1})
-            },
-            fn _ -> :ok end
-          )
-
-        assert [%{type: "tool_use", id: "call_map", name: "echo", input: %{"x" => 1}}] =
-                 map_msg.content
-
-        map_deltas =
-          drain_tagged(:map_args_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Jason.decode!(Enum.map_join(map_deltas, & &1.arguments_delta)) == %{"x" => 1}
+      assert_raise RuntimeError, "turn_exploded", fn ->
+        Alloy.run("boom",
+          provider: {TestProvider, agent_pid: err_pid},
+          middleware: [RaiseBeforeCompletionMiddleware],
+          on_event: &send(parent, {:boom_ev, &1})
+        )
       end
 
-      # 9. Throwing from :turn_start still attempts paired :turn_end (status: :error) before propagating.
+      boom_events = drain_tagged(:boom_ev)
+      assert Enum.any?(boom_events, &(&1.event == :turn_start and &1.turn == 1))
+      assert Enum.any?(boom_events, &(&1.event == :turn_end and &1.payload.status == :error))
+
+      # Post-response (:after_completion) and refusal (:on_error) exceptions keep stop_reason & usage
+      for {response, middleware, expected_msg, expected_sr} <- [
+            {%{
+               stop_reason: :end_turn,
+               messages: [Message.assistant("done")],
+               usage: %{input_tokens: 7, output_tokens: 3}
+             }, RaiseAfterCompletionMiddleware, "after_completion_boom", :end_turn},
+            {%{stop_reason: :refusal, messages: [], usage: %{input_tokens: 7, output_tokens: 3}},
+             RaiseOnErrorMiddleware, "on_error_boom", :refusal}
+          ] do
+        {:ok, pid} = TestProvider.start_link([{:ok, response}])
+
+        assert_raise RuntimeError, expected_msg, fn ->
+          Alloy.run("go",
+            provider: {TestProvider, agent_pid: pid},
+            middleware: [middleware],
+            on_event: &send(parent, {:post_err_ev, &1})
+          )
+        end
+
+        assert [
+                 %{
+                   event: :turn_end,
+                   payload: %{
+                     turn: 1,
+                     status: :error,
+                     stop_reason: ^expected_sr,
+                     usage: %Usage{input_tokens: 7, output_tokens: 3}
+                   }
+                 }
+               ] = Enum.filter(drain_tagged(:post_err_ev), &(&1.event == :turn_end))
+      end
+
+      # Throwing from :turn_start still attempts paired :turn_end (:error) before propagating
       {:ok, ts_pid} = TestProvider.start_link([TestProvider.text_response("never")])
 
       assert catch_throw(
@@ -2681,1045 +1449,63 @@ defmodule Alloy.ReasoningAndEventsTest do
       assert Enum.any?(ts_events, &(&1.event == :turn_end and &1.payload.status == :error))
     end
 
-    test "OpenAI malformed output_item.added arguments and Gemini generation-error candidate suppress deltas and preserve retries" do
-      parent = self()
-
-      # 1. OpenAI/xAI: output_item.added with invalid argument types (nil, [], 42) must NOT emit
-      #    :tool_call_delta and must preserve retry and fallback eligibility on response.failed.
-      for bad_args <- [nil, [], 42] do
-        attempts = :atomics.new(1, signed: false)
-
-        added_bad_plug = fn conn ->
-          n = :atomics.add_get(attempts, 1, 1)
-
-          sse =
-            if n == 1 do
-              sse_event("response.output_item.added", %{
-                "type" => "response.output_item.added",
-                "output_index" => 0,
-                "item" => %{
-                  "type" => "function_call",
-                  "id" => "fc_add_bad",
-                  "call_id" => "call_add_bad",
-                  "name" => "echo",
-                  "arguments" => bad_args
-                }
-              }) <>
-                sse_event("response.failed", %{
-                  "type" => "response.failed",
-                  "response" => %{
-                    "status" => "failed",
-                    "error" => %{"code" => "server_error", "message" => "transient"}
-                  }
-                })
-            else
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_add_ok",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "message",
-                      "role" => "assistant",
-                      "content" => [%{"type" => "output_text", "text" => "retried added"}]
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-            end
-
-          conn
-          |> Plug.Conn.put_resp_content_type("text/event-stream")
-          |> Plug.Conn.send_resp(200, sse)
-        end
-
-        assert {:ok, %{text: "retried added"}} =
-                 Alloy.stream("hi", fn _ -> :ok end,
-                   provider:
-                     {OpenAI,
-                      api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: added_bad_plug]},
-                   max_retries: 1,
-                   retry_backoff_ms: 0,
-                   on_event: &send(parent, {:added_bad_ev, &1})
-                 )
-
-        assert :atomics.get(attempts, 1) == 2
-        refute Enum.any?(drain_tagged(:added_bad_ev), &(&1.event == :tool_call_delta))
-      end
-
-      # 2. Gemini: candidate carrying finishReason "UNEXPECTED_TOOL_CALL" suppresses :tool_call_delta
-      #    and preserves both retry and fallback eligibility.
-      gem_attempts = :atomics.new(1, signed: false)
-
-      gem_err_plug = fn conn ->
-        n = :atomics.add_get(gem_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            "data: " <>
-              Jason.encode!(%{
-                "candidates" => [
-                  %{
-                    "content" => %{
-                      "role" => "model",
-                      "parts" => [%{"functionCall" => %{"name" => "echo", "args" => %{"x" => 1}}}]
-                    },
-                    "finishReason" => "UNEXPECTED_TOOL_CALL"
-                  }
-                ],
-                "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-              }) <> "\n\n"
-          else
-            "data: " <>
-              Jason.encode!(%{
-                "candidates" => [
-                  %{
-                    "content" => %{"role" => "model", "parts" => [%{"text" => "gemini ok"}]},
-                    "finishReason" => "STOP"
-                  }
-                ],
-                "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-              }) <> "\n\n"
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "gemini ok"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {Gemini,
-                    api_key: "sk-gem",
-                    model: "gemini-3.8-flash",
-                    req_options: [plug: gem_err_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:gem_err_ev, &1})
-               )
-
-      assert :atomics.get(gem_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:gem_err_ev), &(&1.event == :tool_call_delta))
-
-      # Also verify Gemini fallback eligibility with max_retries: 0.
-      gem_fb_plug =
-        sse_plug(
-          "data: " <>
-            Jason.encode!(%{
-              "candidates" => [
-                %{
-                  "content" => %{
-                    "role" => "model",
-                    "parts" => [%{"functionCall" => %{"name" => "echo", "args" => %{"x" => 1}}}]
-                  },
-                  "finishReason" => "UNEXPECTED_TOOL_CALL"
-                }
-              ],
-              "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-            }) <> "\n\n"
-        )
-
-      {:ok, gem_fb_pid} = TestProvider.start_link([TestProvider.text_response("gem fallback")])
-
-      assert {:ok, %{text: "gem fallback"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {Gemini,
-                    api_key: "sk-gem", model: "gemini-3.8-flash", req_options: [plug: gem_fb_plug]},
-                 fallback_providers: [{TestProvider, agent_pid: gem_fb_pid}],
-                 max_retries: 0,
-                 on_event: &send(parent, {:gem_fb_ev, &1})
-               )
-
-      refute Enum.any?(drain_tagged(:gem_fb_ev), &(&1.event == :tool_call_delta))
-
-      # 3. Gemini MISSING_THOUGHT_SIGNATURE suppresses :tool_call_delta and preserves fallback.
-      gem_sig_plug =
-        sse_plug(
-          "data: " <>
-            Jason.encode!(%{
-              "candidates" => [
-                %{
-                  "content" => %{
-                    "role" => "model",
-                    "parts" => [%{"functionCall" => %{"name" => "echo", "args" => %{"x" => 1}}}]
-                  },
-                  "finishReason" => "MISSING_THOUGHT_SIGNATURE"
-                }
-              ],
-              "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
-            }) <> "\n\n"
-        )
-
-      {:ok, gem_sig_fb_pid} =
-        TestProvider.start_link([TestProvider.text_response("sig fallback ok")])
-
-      assert {:ok, %{text: "sig fallback ok"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {Gemini,
-                    api_key: "sk-gem",
-                    model: "gemini-3.8-flash",
-                    req_options: [plug: gem_sig_plug]},
-                 fallback_providers: [{TestProvider, agent_pid: gem_sig_fb_pid}],
-                 max_retries: 0,
-                 on_event: &send(parent, {:gem_sig_ev, &1})
-               )
-
-      refute Enum.any?(drain_tagged(:gem_sig_ev), &(&1.event == :tool_call_delta))
-
-      # 4. Anthropic negative tool-call index suppresses :tool_call_delta and preserves retry + fallback.
-      ant_neg_attempts = :atomics.new(1, signed: false)
-
-      ant_neg_plug = fn conn ->
-        n = :atomics.add_get(ant_neg_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            sse_event("message_start", %{
-              "type" => "message_start",
-              "message" => %{
-                "id" => "m_neg",
-                "role" => "assistant",
-                "usage" => %{"input_tokens" => 1}
-              }
-            }) <>
-              sse_event("content_block_start", %{
-                "type" => "content_block_start",
-                "index" => -1,
-                "content_block" => %{
-                  "type" => "tool_use",
-                  "id" => "toolu_neg",
-                  "name" => "echo",
-                  "input" => %{}
-                }
-              }) <>
-              sse_event("error", %{
-                "type" => "error",
-                "error" => %{"type" => "overloaded_error", "message" => "busy"}
-              })
-          else
-            sse_event("message_start", %{
-              "type" => "message_start",
-              "message" => %{
-                "id" => "m_neg2",
-                "role" => "assistant",
-                "usage" => %{"input_tokens" => 1}
-              }
-            }) <>
-              sse_event("content_block_start", %{
-                "type" => "content_block_start",
-                "index" => 0,
-                "content_block" => %{"type" => "text", "text" => ""}
-              }) <>
-              sse_event("content_block_delta", %{
-                "type" => "content_block_delta",
-                "index" => 0,
-                "delta" => %{"type" => "text_delta", "text" => "ant neg recovered"}
-              }) <>
-              sse_event("content_block_stop", %{"type" => "content_block_stop", "index" => 0}) <>
-              sse_event("message_delta", %{
-                "type" => "message_delta",
-                "delta" => %{"stop_reason" => "end_turn"},
-                "usage" => %{"output_tokens" => 1}
-              }) <>
-              sse_event("message_stop", %{"type" => "message_stop"})
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "ant neg recovered"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {Anthropic,
-                    api_key: "sk-ant",
-                    model: "claude-sonnet-4-6",
-                    req_options: [plug: ant_neg_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:ant_neg_ev, &1})
-               )
-
-      assert :atomics.get(ant_neg_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:ant_neg_ev), &(&1.event == :tool_call_delta))
-
-      # 5. OpenAICompat (OpenAIStream) negative tool-call index suppresses :tool_call_delta
-      #    and preserves both retry and fallback eligibility.
-      compat_neg_attempts = :atomics.new(1, signed: false)
-
-      compat_neg_plug = fn conn ->
-        n = :atomics.add_get(compat_neg_attempts, 1, 1)
-
-        sse =
-          if n == 1 do
-            "data: " <>
-              Jason.encode!(%{
-                "choices" => [
-                  %{
-                    "index" => 0,
-                    "delta" => %{
-                      "tool_calls" => [
-                        %{
-                          "index" => -1,
-                          "id" => "call_neg",
-                          "function" => %{"name" => "echo", "arguments" => "{}"}
-                        }
-                      ]
-                    }
-                  }
-                ]
-              }) <>
-              "\n\n" <>
-              "data: " <>
-              Jason.encode!(%{
-                "error" => %{"type" => "server_error", "message" => "transient"}
-              }) <> "\n\n"
-          else
-            "data: " <>
-              Jason.encode!(%{
-                "choices" => [
-                  %{
-                    "index" => 0,
-                    "delta" => %{"content" => "compat neg ok"},
-                    "finish_reason" => nil
-                  }
-                ]
-              }) <>
-              "\n\n" <>
-              "data: " <>
-              Jason.encode!(%{
-                "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}],
-                "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
-              }) <> "\n\ndata: [DONE]\n\n"
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:ok, %{text: "compat neg ok"}} =
-               Alloy.stream("hi", fn _ -> :ok end,
-                 provider:
-                   {OpenAICompat,
-                    api_url: "https://compat.example/v1",
-                    api_key: "sk-compat",
-                    model: "qwen3",
-                    req_options: [plug: compat_neg_plug]},
-                 max_retries: 1,
-                 retry_backoff_ms: 0,
-                 on_event: &send(parent, {:compat_neg_ev, &1})
-               )
-
-      assert :atomics.get(compat_neg_attempts, 1) == 2
-      refute Enum.any?(drain_tagged(:compat_neg_ev), &(&1.event == :tool_call_delta))
-    end
-
-    test "OpenAI Responses preserves output_item.added prefix and suppresses mismatched output_index deltas" do
-      parent = self()
-
-      # 1. OpenAI/xAI: non-empty arguments prefix in output_item.added is preserved once when
-      #    call_id is immediate, and deferred-call_id calls catch up cleanly on .done/.completed
-      #    without duplication.
-      for include_call_id? <- [true, false] do
-        added_item =
-          %{
-            "type" => "function_call",
-            "id" => "fc_pref",
-            "name" => "echo",
-            "arguments" => "{\"x\":"
-          }
-          |> then(fn m ->
-            if include_call_id?, do: Map.put(m, "call_id", "call_pref_oai"), else: m
-          end)
-
-        done_item = %{
-          "type" => "function_call",
-          "id" => "fc_pref",
-          "call_id" => "call_pref_oai",
-          "name" => "echo",
-          "arguments" => "{\"x\":1}"
-        }
-
-        added_prefix_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => added_item
-            }) <>
-              sse_event("response.function_call_arguments.delta", %{
-                "type" => "response.function_call_arguments.delta",
-                "output_index" => 0,
-                "item_id" => "fc_pref",
-                "delta" => "1}"
-              }) <>
-              sse_event("response.output_item.done", %{
-                "type" => "response.output_item.done",
-                "output_index" => 0,
-                "item" => done_item
-              }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_added_pref",
-                  "status" => "completed",
-                  "output" => [done_item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        {:ok, %{messages: [ap_msg]}} =
-          OpenAI.stream(
-            [Message.user("hi")],
-            [],
-            %{
-              api_key: "sk-oai",
-              model: "gpt-5.4",
-              req_options: [plug: added_prefix_plug],
-              on_event: &send(parent, {:added_pref_ev, &1})
-            },
-            fn _ -> :ok end
-          )
-
-        assert [%{type: "tool_use", id: "call_pref_oai", name: "echo", input: %{"x" => 1}}] =
-                 ap_msg.content
-
-        ap_deltas =
-          drain_tagged(:added_pref_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Enum.all?(ap_deltas, &(&1.id == "call_pref_oai" and &1.name == "echo"))
-        assert Enum.map_join(ap_deltas, & &1.arguments_delta) == "{\"x\":1}"
-      end
-
-      # 2. OpenAI/xAI: non-empty arguments prefix in output_item.added followed directly by
-      #    output_item.done / response.completed (with NO intervening argument deltas) emits the
-      #    missing suffix without duplication, for both immediate and deferred call_id.
-      for include_call_id? <- [true, false] do
-        added_item =
-          %{
-            "type" => "function_call",
-            "id" => "fc_pref_nodelta",
-            "name" => "echo",
-            "arguments" => "{\"x\":"
-          }
-          |> then(fn m ->
-            if include_call_id?, do: Map.put(m, "call_id", "call_pref_nodelta"), else: m
-          end)
-
-        done_item = %{
-          "type" => "function_call",
-          "id" => "fc_pref_nodelta",
-          "call_id" => "call_pref_nodelta",
-          "name" => "echo",
-          "arguments" => "{\"x\":1}"
-        }
-
-        prefix_done_plug =
-          sse_plug(
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => added_item
-            }) <>
-              sse_event("response.output_item.done", %{
-                "type" => "response.output_item.done",
-                "output_index" => 0,
-                "item" => done_item
-              }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_pref_nodelta",
-                  "status" => "completed",
-                  "output" => [done_item],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          )
-
-        {:ok, %{messages: [nd_msg]}} =
-          OpenAI.stream(
-            [Message.user("hi")],
-            [],
-            %{
-              api_key: "sk-oai",
-              model: "gpt-5.4",
-              req_options: [plug: prefix_done_plug],
-              on_event: &send(parent, {:pref_nodelta_ev, &1})
-            },
-            fn _ -> :ok end
-          )
-
-        assert [%{type: "tool_use", id: "call_pref_nodelta", name: "echo", input: %{"x" => 1}}] =
-                 nd_msg.content
-
-        nd_deltas =
-          drain_tagged(:pref_nodelta_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Enum.all?(nd_deltas, &(&1.id == "call_pref_nodelta" and &1.name == "echo"))
-        assert Enum.map_join(nd_deltas, & &1.arguments_delta) == "{\"x\":1}"
-      end
-
-      # 3. OpenAI/xAI: omitting optional item.id on output_item.done and re-supplying it on
-      #    response.completed must NOT duplicate arguments, and contradictory item_id/output_index
-      #    deltas must be suppressed instead of mis-indexed across calls.
-      omit_id_done_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_a",
-              "call_id" => "call_a",
-              "name" => "echo",
-              "arguments" => ""
-            }
-          }) <>
-            sse_event("response.output_item.done", %{
-              "type" => "response.output_item.done",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "call_id" => "call_a",
-                "name" => "echo",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_omit_id",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_a",
-                    "call_id" => "call_a",
-                    "name" => "echo",
-                    "arguments" => "{\"x\":1}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, %{messages: [omit_msg]}} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: omit_id_done_plug],
-            on_event: &send(parent, {:omit_id_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_a", name: "echo", input: %{"x" => 1}}] =
-               omit_msg.content
-
-      omit_deltas =
-        drain_tagged(:omit_id_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.map_join(omit_deltas, & &1.arguments_delta) == "{\"x\":1}"
-
-      # Contradictory item_id / output_index delta across two calls must be suppressed.
-      conflict_idx_plug =
-        sse_plug(
-          sse_event("response.output_item.added", %{
-            "type" => "response.output_item.added",
-            "output_index" => 0,
-            "item" => %{
-              "type" => "function_call",
-              "id" => "fc_0",
-              "call_id" => "call_0",
-              "name" => "echo",
-              "arguments" => ""
-            }
-          }) <>
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 1,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_1",
-                "call_id" => "call_1",
-                "name" => "echo",
-                "arguments" => ""
-              }
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_0",
-              "output_index" => 1,
-              "delta" => "{\"wrong\":true}"
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_0",
-              "output_index" => 0,
-              "delta" => "{\"ok\":0}"
-            }) <>
-            sse_event("response.function_call_arguments.delta", %{
-              "type" => "response.function_call_arguments.delta",
-              "item_id" => "fc_1",
-              "output_index" => 1,
-              "delta" => "{\"ok\":1}"
-            }) <>
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_conflict",
-                "status" => "completed",
-                "output" => [
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_0",
-                    "call_id" => "call_0",
-                    "name" => "echo",
-                    "arguments" => "{\"ok\":0}"
-                  },
-                  %{
-                    "type" => "function_call",
-                    "id" => "fc_1",
-                    "call_id" => "call_1",
-                    "name" => "echo",
-                    "arguments" => "{\"ok\":1}"
-                  }
-                ],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-        )
-
-      {:ok, _} =
-        OpenAI.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_key: "sk-oai",
-            model: "gpt-5.4",
-            req_options: [plug: conflict_idx_plug],
-            on_event: &send(parent, {:conflict_idx_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      conflict_deltas =
-        drain_tagged(:conflict_idx_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      refute Enum.any?(conflict_deltas, &(&1.arguments_delta =~ "wrong"))
-
-      assert conflict_deltas
-             |> Enum.filter(&(&1.id == "call_0"))
-             |> Enum.all?(&(&1.index == 0))
-
-      assert conflict_deltas
-             |> Enum.filter(&(&1.id == "call_1"))
-             |> Enum.all?(&(&1.index == 1))
-    end
-
-    test "OpenAICompat rejects conflicting tool call id or function name on an existing index" do
-      parent = self()
-
-      # OpenAICompat: conflicting tool call id or function name on an existing index fails
-      # with :protocol_error instead of splitting one argument document across two identities,
-      # while identical repeated metadata and omitted/null/empty metadata continue to succeed.
-      for conflicting_tc <- [
-            %{"index" => 0, "id" => "call_b", "function" => %{"arguments" => "1}"}},
-            %{"index" => 0, "function" => %{"name" => "delete", "arguments" => "1}"}},
-            %{
-              "index" => 0,
-              "id" => "call_b",
-              "function" => %{"name" => "delete", "arguments" => "1}"}
-            }
-          ] do
-        oc_conflict_sse =
-          "data: " <>
-            Jason.encode!(%{
-              "choices" => [
-                %{
-                  "index" => 0,
-                  "delta" => %{
-                    "tool_calls" => [
-                      %{
-                        "index" => 0,
-                        "id" => "call_a",
-                        "function" => %{"name" => "read", "arguments" => "{\"x\":"}
-                      }
-                    ]
-                  }
-                }
-              ]
-            }) <>
-            "\n\ndata: " <>
-            Jason.encode!(%{
-              "choices" => [%{"index" => 0, "delta" => %{"tool_calls" => [conflicting_tc]}}]
-            }) <>
-            "\n\ndata: " <>
-            Jason.encode!(%{"choices" => [%{"index" => 0, "finish_reason" => "tool_calls"}]}) <>
-            "\n\ndata: [DONE]\n\n"
-
-        assert {:error, %Error{kind: :protocol_error}} =
-                 OpenAICompat.stream(
-                   [Message.user("hi")],
-                   [],
-                   %{
-                     api_url: "https://compat.example/v1",
-                     api_key: "sk-compat",
-                     model: "compat-model",
-                     req_options: [plug: sse_plug(oc_conflict_sse)],
-                     on_event: &send(parent, {:occ_ev, &1})
-                   },
-                   fn _ -> :ok end
-                 )
-
-        occ_deltas =
-          drain_tagged(:occ_ev)
-          |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-          |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-        assert Enum.all?(occ_deltas, &(&1.id == "call_a" and &1.name == "read"))
-      end
-
-      oc_repeat_sse =
-        "data: " <>
-          Jason.encode!(%{
-            "choices" => [
-              %{
-                "index" => 0,
-                "delta" => %{
-                  "tool_calls" => [
-                    %{
-                      "index" => 0,
-                      "id" => "call_a",
-                      "function" => %{"name" => "read", "arguments" => "{\"x\":"}
-                    }
-                  ]
-                }
-              }
-            ]
-          }) <>
-          "\n\ndata: " <>
-          Jason.encode!(%{
-            "choices" => [
-              %{
-                "index" => 0,
-                "delta" => %{
-                  "tool_calls" => [
-                    %{
-                      "index" => 0,
-                      "id" => "call_a",
-                      "function" => %{"name" => "read", "arguments" => "1"}
-                    }
-                  ]
-                }
-              }
-            ]
-          }) <>
-          "\n\ndata: " <>
-          Jason.encode!(%{
-            "choices" => [
-              %{
-                "index" => 0,
-                "delta" => %{
-                  "tool_calls" => [
-                    %{
-                      "index" => 0,
-                      "id" => nil,
-                      "function" => %{"name" => "", "arguments" => "}"}
-                    }
-                  ]
-                }
-              }
-            ]
-          }) <>
-          "\n\ndata: " <>
-          Jason.encode!(%{"choices" => [%{"index" => 0, "finish_reason" => "tool_calls"}]}) <>
-          "\n\ndata: [DONE]\n\n"
-
-      {:ok, %{messages: [oc_repeat_msg]}} =
-        OpenAICompat.stream(
-          [Message.user("hi")],
-          [],
-          %{
-            api_url: "https://compat.example/v1",
-            api_key: "sk-compat",
-            model: "compat-model",
-            req_options: [plug: sse_plug(oc_repeat_sse)],
-            on_event: &send(parent, {:ocr_ev, &1})
-          },
-          fn _ -> :ok end
-        )
-
-      assert [%{type: "tool_use", id: "call_a", name: "read", input: %{"x" => 1}}] =
-               oc_repeat_msg.content
-
-      ocr_deltas =
-        drain_tagged(:ocr_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p end)
-
-      assert Enum.all?(ocr_deltas, &(&1.id == "call_a" and &1.name == "read"))
-      assert Jason.decode!(Enum.map_join(ocr_deltas, & &1.arguments_delta)) == %{"x" => 1}
-    end
-
-    test "overflow recovery suppression, OwnedWorker pre-deadline, and provider-level on_event" do
-      parent = self()
-
-      # 1. Context-overflow recovery does NOT retry after streaming deltas (:tool_call_delta)
-      #     have already been emitted to a subscriber, preventing duplicate/abandoned calls.
-      req_count = :atomics.new(1, signed: false)
-
-      overflow_after_delta_plug = fn conn ->
-        attempt = :atomics.add_get(req_count, 1, 1)
-
-        sse =
-          if attempt == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_ov_1",
-                "call_id" => "call_ov_1",
-                "name" => "echo",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "id" => "resp_ov_1",
-                  "status" => "failed",
-                  "error" => %{
-                    "code" => "context_length_exceeded",
-                    "message" => "Your input exceeds the context window of this model."
-                  }
-                }
-              })
-          else
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_ov_2",
-                "call_id" => "call_ov_2",
-                "name" => "echo",
-                "arguments" => "{\"x\":2}"
-              }
-            }) <>
-              sse_event("response.completed", %{
-                "type" => "response.completed",
-                "response" => %{
-                  "id" => "resp_ov_2",
-                  "status" => "completed",
-                  "output" => [
-                    %{
-                      "type" => "function_call",
-                      "id" => "fc_ov_2",
-                      "call_id" => "call_ov_2",
-                      "name" => "echo",
-                      "arguments" => "{\"x\":2}"
-                    }
-                  ],
-                  "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-                }
-              })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:error, %Alloy.Result{status: :error}} =
-               Alloy.stream(
-                 "hi",
-                 fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai",
-                    model: "gpt-5.4",
-                    req_options: [plug: overflow_after_delta_plug]},
-                 max_retries: 0,
-                 middleware: [ShrinkOverflowMiddleware],
-                 on_event: &send(parent, {:ov_ev, &1})
-               )
-
-      assert :atomics.get(req_count, 1) == 1
-
-      ov_tool_ids =
-        drain_tagged(:ov_ev)
-        |> Enum.filter(&(&1.event == :tool_call_delta))
-        |> Enum.map(& &1.payload.id)
-        |> Enum.uniq()
-
-      assert ov_tool_ids == ["call_ov_1"]
-
-      # 2. OwnedWorker enforces deadline before executing the worker function so an already
-      #     expired deadline cannot run tool side effects even under dispatch/scheduling delay.
-      expired_deadline = System.monotonic_time(:millisecond) - 1
-
-      owner =
-        Alloy.OwnedWorker.start(expired_deadline, fn ->
-          send(parent, :expired_worker_ran)
-          :unexpected
-        end)
-
-      assert Task.await(owner, 1_000) == :timeout
-      refute_received :expired_worker_ran
-
-      # 3. Provider-level :on_event callback (without a top-level :on_event subscriber) still
-      #     propagates chunks_emitted? from Retry to Turn so context-overflow recovery never
-      #     starts a second request after emitting deltas.
-      provider_cb_reqs = :atomics.new(1, signed: false)
-
-      provider_cb_overflow_plug = fn conn ->
-        attempt = :atomics.add_get(provider_cb_reqs, 1, 1)
-
-        sse =
-          if attempt == 1 do
-            sse_event("response.output_item.added", %{
-              "type" => "response.output_item.added",
-              "output_index" => 0,
-              "item" => %{
-                "type" => "function_call",
-                "id" => "fc_pcb_1",
-                "call_id" => "call_pcb_1",
-                "name" => "echo",
-                "arguments" => "{\"x\":1}"
-              }
-            }) <>
-              sse_event("response.failed", %{
-                "type" => "response.failed",
-                "response" => %{
-                  "id" => "resp_pcb_1",
-                  "status" => "failed",
-                  "error" => %{
-                    "code" => "context_length_exceeded",
-                    "message" => "Your input exceeds the context window of this model."
-                  }
-                }
-              })
-          else
-            sse_event("response.completed", %{
-              "type" => "response.completed",
-              "response" => %{
-                "id" => "resp_pcb_2",
-                "status" => "completed",
-                "output" => [],
-                "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-              }
-            })
-          end
-
-        conn
-        |> Plug.Conn.put_resp_content_type("text/event-stream")
-        |> Plug.Conn.send_resp(200, sse)
-      end
-
-      assert {:error, %Alloy.Result{status: :error}} =
-               Alloy.stream(
-                 "hi",
-                 fn _ -> :ok end,
-                 provider:
-                   {OpenAI,
-                    api_key: "sk-oai",
-                    model: "gpt-5.4",
-                    on_event: &send(parent, {:pcb_ev, &1}),
-                    req_options: [plug: provider_cb_overflow_plug]},
-                 max_retries: 0,
-                 middleware: [ShrinkOverflowMiddleware]
-               )
-
-      assert :atomics.get(provider_cb_reqs, 1) == 1
-
-      pcb_ids =
-        drain_tagged(:pcb_ev)
-        |> Enum.filter(&match?({:tool_call_delta, _}, &1))
-        |> Enum.map(fn {:tool_call_delta, p} -> p.id end)
-        |> Enum.uniq()
-
-      assert pcb_ids == ["call_pcb_1"]
-    end
-
     test "deadline expiry during slow :turn_stop telemetry or :turn_end callback agrees with Result.status" do
       parent = self()
 
-      # 1. Deadline expiry during a slow [:alloy, :turn, :stop] telemetry handler OR a slow
-      #     :turn_end :on_event callback routes the boundary timeout through turn lifecycle
-      #     reporting so the final :turn_end always agrees with Result.status (:error).
-      tel_handler_id = "slice2-slow-turn-stop-#{inspect(make_ref())}"
+      # Slow [:alloy, :turn, :stop] telemetry flips both continuing and max_turns: 1 turns to :error
+      for extra_opts <- [[], [max_turns: 1]] do
+        tel_id = "slice2-slow-turn-stop-#{inspect(make_ref())}"
 
-      :ok =
-        :telemetry.attach(
-          tel_handler_id,
-          [:alloy, :turn, :stop],
-          fn _ev, _meas, meta, _cfg ->
-            if self() == parent and meta.turn == 1, do: Process.sleep(160)
-          end,
-          nil
-        )
+        :ok =
+          :telemetry.attach(
+            tel_id,
+            [:alloy, :turn, :stop],
+            fn _ev, _meas, meta, _cfg ->
+              if self() == parent and meta.turn == 1, do: Process.sleep(160)
+            end,
+            nil
+          )
 
-      try do
-        {:ok, slow_tel_pid} =
-          TestProvider.start_link([
-            TestProvider.tool_use_response([
-              %{id: "t_tel", name: "echo", input: %{"text" => "hi"}}
-            ]),
-            TestProvider.text_response("should not run")
-          ])
+        try do
+          {:ok, pid} =
+            TestProvider.start_link([
+              TestProvider.tool_use_response([
+                %{id: "t1", name: "echo", input: %{"text" => "hi"}}
+              ]),
+              TestProvider.text_response("should not run")
+            ])
 
-        assert {:error, %Alloy.Result{status: :error, turns: 1}} =
-                 Alloy.run("go",
-                   provider: {TestProvider, agent_pid: slow_tel_pid},
-                   tools: [EchoTool],
-                   timeout_ms: 120,
-                   on_event: &send(parent, {:slow_tel_ev, &1})
-                 )
-      after
-        :telemetry.detach(tel_handler_id)
+          assert {:error, %Alloy.Result{status: :error, turns: 1}} =
+                   Alloy.run(
+                     "go",
+                     [
+                       provider: {TestProvider, agent_pid: pid},
+                       tools: [EchoTool],
+                       timeout_ms: 120,
+                       on_event: &send(parent, {:slow_tel_ev, &1})
+                     ] ++ extra_opts
+                   )
+        after
+          :telemetry.detach(tel_id)
+        end
+
+        evs = drain_tagged(:slow_tel_ev)
+        assert [%{turn: 1}] = Enum.filter(evs, &(&1.event == :turn_start))
+
+        assert [%{turn: 1, payload: %{status: :error}}] =
+                 Enum.filter(evs, &(&1.event == :turn_end))
       end
 
-      slow_tel_events = drain_tagged(:slow_tel_ev)
-      slow_tel_starts = Enum.filter(slow_tel_events, &(&1.event == :turn_start))
-      slow_tel_ends = Enum.filter(slow_tel_events, &(&1.event == :turn_end))
-
-      assert [%{turn: 1}] = slow_tel_starts
-      assert [%{turn: 1, payload: %{status: :error}}] = slow_tel_ends
-
-      {:ok, slow_cb_pid} =
+      # Slow :turn_end callback on continuing turn fails turn 2; on max_turns: 1 preserves :max_turns
+      {:ok, cb_pid} =
         TestProvider.start_link([
-          TestProvider.tool_use_response([
-            %{id: "t_cb", name: "echo", input: %{"text" => "hi"}}
-          ]),
+          TestProvider.tool_use_response([%{id: "t_cb", name: "echo", input: %{"text" => "hi"}}]),
           TestProvider.text_response("should not run")
         ])
 
       assert {:error, %Alloy.Result{status: :error, turns: 1}} =
                Alloy.run("go",
-                 provider: {TestProvider, agent_pid: slow_cb_pid},
+                 provider: {TestProvider, agent_pid: cb_pid},
                  tools: [EchoTool],
                  timeout_ms: 120,
                  on_event: fn ev ->
@@ -3728,60 +1514,12 @@ defmodule Alloy.ReasoningAndEventsTest do
                  end
                )
 
-      slow_cb_ends =
-        drain_tagged(:slow_cb_ev)
-        |> Enum.filter(&(&1.event == :turn_end))
-
       assert [%{turn: 1, payload: %{status: :running}}, %{turn: 2, payload: %{status: :error}}] =
-               slow_cb_ends
-
-      # 2. Deadline expiry during [:alloy, :turn, :stop] telemetry when turn 1 was finalized
-      #     as :max_turns rechecks before :turn_end so the single turn verdict is :error (no
-      #     phantom turn 2); time spent inside the user's own final :turn_end callback does not
-      #     overturn an already-published :max_turns verdict or synthesize a turn past max_turns.
-      max_turns_tel_id = "slice2-max-turns-slow-stop-#{inspect(make_ref())}"
-
-      :ok =
-        :telemetry.attach(
-          max_turns_tel_id,
-          [:alloy, :turn, :stop],
-          fn _ev, _meas, meta, _cfg ->
-            if self() == parent and meta.turn == 1, do: Process.sleep(160)
-          end,
-          nil
-        )
-
-      try do
-        {:ok, mt_tel_pid} =
-          TestProvider.start_link([
-            TestProvider.tool_use_response([
-              %{id: "t_mt_tel", name: "echo", input: %{"text" => "hi"}}
-            ])
-          ])
-
-        assert {:error, %Alloy.Result{status: :error, turns: 1}} =
-                 Alloy.run("go",
-                   provider: {TestProvider, agent_pid: mt_tel_pid},
-                   tools: [EchoTool],
-                   max_turns: 1,
-                   timeout_ms: 120,
-                   on_event: &send(parent, {:mt_tel_ev, &1})
-                 )
-      after
-        :telemetry.detach(max_turns_tel_id)
-      end
-
-      mt_tel_events = drain_tagged(:mt_tel_ev)
-      assert [%{turn: 1}] = Enum.filter(mt_tel_events, &(&1.event == :turn_start))
-
-      assert [%{turn: 1, payload: %{status: :error}}] =
-               Enum.filter(mt_tel_events, &(&1.event == :turn_end))
+               Enum.filter(drain_tagged(:slow_cb_ev), &(&1.event == :turn_end))
 
       {:ok, mt_cb_pid} =
         TestProvider.start_link([
-          TestProvider.tool_use_response([
-            %{id: "t_mt_cb", name: "echo", input: %{"text" => "hi"}}
-          ])
+          TestProvider.tool_use_response([%{id: "t_mt", name: "echo", input: %{"text" => "hi"}}])
         ])
 
       assert {:ok, %Alloy.Result{status: :max_turns, turns: 1}} =
@@ -3796,12 +1534,792 @@ defmodule Alloy.ReasoningAndEventsTest do
                  end
                )
 
-      mt_cb_events = drain_tagged(:mt_cb_ev)
-      assert [%{turn: 1}] = Enum.filter(mt_cb_events, &(&1.event == :turn_start))
+      mt_evs = drain_tagged(:mt_cb_ev)
+      assert [%{turn: 1}] = Enum.filter(mt_evs, &(&1.event == :turn_start))
 
       assert [%{turn: 1, payload: %{status: :max_turns}}] =
-               Enum.filter(mt_cb_events, &(&1.event == :turn_end))
+               Enum.filter(mt_evs, &(&1.event == :turn_end))
     end
+  end
+
+  describe "OpenAI and xAI Responses streaming edge cases" do
+    test "unsubscribed stream retries after tool_call_delta and emits [:alloy, :event] :text_delta telemetry" do
+      parent = self()
+
+      {attempts, flaky_plug} =
+        retry_once_plug(
+          oai_added_sse(0, oai_fn_item(%{"arguments" => ""})) <> oai_failed_sse(),
+          oai_text_delta_sse("recovered") <> oai_text_completed_sse("recovered")
+        )
+
+      assert {:ok, %{text: "recovered"}} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider:
+                   {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: flaky_plug]},
+                 max_retries: 1,
+                 retry_backoff_ms: 0
+               )
+
+      assert :atomics.get(attempts, 1) == 2
+
+      # Both unsubscribed and provider-level :on_event runs still fire [:alloy, :event] :text_delta
+      for provider_extra <- [[], [on_event: fn _ev -> :ok end]] do
+        tel_id = "slice2-text-delta-#{inspect(make_ref())}"
+
+        :telemetry.attach(
+          tel_id,
+          [:alloy, :event],
+          fn _ev, _m, meta, _ ->
+            if self() == parent and meta.event == :text_delta, do: send(parent, {:tel_td, meta})
+          end,
+          nil
+        )
+
+        try do
+          plug = sse_plug(oai_text_delta_sse("hello") <> oai_text_completed_sse("hello"))
+
+          assert {:ok, %{text: "hello"}} =
+                   Alloy.stream("hi", fn _ -> :ok end,
+                     provider:
+                       {OpenAI,
+                        [api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: plug]] ++
+                          provider_extra}
+                   )
+
+          assert_received {:tel_td, %{event: :text_delta, turn: 1}}
+        after
+          :telemetry.detach(tel_id)
+        end
+      end
+    end
+
+    test "overflow recovery does not retry after tool_call_delta is emitted to top-level or provider-level :on_event" do
+      parent = self()
+
+      overflow_sse =
+        oai_added_sse(
+          0,
+          oai_fn_item(%{"id" => "fc_ov", "call_id" => "call_ov", "arguments" => ~s({"x":1})})
+        ) <>
+          oai_failed_sse(
+            "context_length_exceeded",
+            "Your input exceeds the context window of this model."
+          )
+
+      for mode <- [:top_level, :provider_level] do
+        {reqs, plug} = retry_once_plug(overflow_sse, oai_completed_sse([]))
+
+        {provider_opts, run_opts} =
+          case mode do
+            :top_level ->
+              {[api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: plug]],
+               [on_event: &send(parent, {:ov_ev, &1})]}
+
+            :provider_level ->
+              {[
+                 api_key: "sk-oai",
+                 model: "gpt-5.4",
+                 on_event: &send(parent, {:ov_ev, &1}),
+                 req_options: [plug: plug]
+               ], []}
+          end
+
+        assert {:error, %Alloy.Result{status: :error}} =
+                 Alloy.stream(
+                   "hi",
+                   fn _ -> :ok end,
+                   [
+                     provider: {OpenAI, provider_opts},
+                     max_retries: 0,
+                     middleware: [ShrinkOverflowMiddleware]
+                   ] ++ run_opts
+                 )
+
+        assert :atomics.get(reqs, 1) == 1
+
+        ids =
+          drain_tagged(:ov_ev)
+          |> Enum.flat_map(fn
+            %{event: :tool_call_delta, payload: %{id: id}} -> [id]
+            {:tool_call_delta, %{id: id}} -> [id]
+            _ -> []
+          end)
+          |> Enum.uniq()
+
+        assert ids == ["call_ov"]
+      end
+    end
+
+    test "malformed interim tool headers or invalid output_item.added args suppress deltas and preserve retries" do
+      parent = self()
+
+      # 1. Invalid header (negative index / non-string id & name), empty name with delta, or invalid added args
+      malformed_first_streams = [
+        oai_added_sse(-2, %{"id" => %{}, "type" => "function_call", "name" => []}) <>
+          oai_failed_sse(),
+        oai_added_sse(0, oai_fn_item(%{"id" => "fc_bad", "call_id" => "call_bad", "name" => ""})) <>
+          oai_args_delta_sse(0, "fc_bad", ~s({"text":"hi"})) <> oai_failed_sse(),
+        oai_added_sse(0, oai_fn_item(%{"arguments" => nil})) <> oai_failed_sse(),
+        oai_added_sse(0, oai_fn_item(%{"arguments" => []})) <> oai_failed_sse(),
+        oai_added_sse(0, oai_fn_item(%{"arguments" => 42})) <> oai_failed_sse()
+      ]
+
+      for first_sse <- malformed_first_streams do
+        {attempts, plug} = retry_once_plug(first_sse, oai_text_completed_sse("clean"))
+
+        assert {:ok, %{text: "clean"}} =
+                 Alloy.stream("hi", fn _ -> :ok end,
+                   provider:
+                     {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: plug]},
+                   max_retries: 1,
+                   retry_backoff_ms: 0,
+                   on_event: &send(parent, {:mal_ev, &1})
+                 )
+
+        assert :atomics.get(attempts, 1) == 2
+        evs = drain_tagged(:mal_ev)
+        refute Enum.any?(evs, &(&1.event == :tool_call_delta))
+        assert Enum.any?(evs, &(&1.event == :turn_end and &1.payload.status == :completed))
+      end
+
+      # 2. Malformed interim header followed by valid response.completed succeeds cleanly
+      quirky_plug =
+        sse_plug(
+          oai_added_sse(-1, %{"id" => %{}, "type" => "function_call", "name" => ""}) <>
+            oai_args_delta_sse(-1, nil, "{}") <> oai_text_completed_sse("still valid")
+        )
+
+      for extra <- [[on_event: &send(parent, {:quirky_ev, &1})], []] do
+        assert {:ok, %{text: "still valid"}} =
+                 Alloy.stream(
+                   "hi",
+                   fn _ -> :ok end,
+                   [
+                     provider:
+                       {OpenAI,
+                        api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: quirky_plug]}
+                   ] ++
+                     extra
+                 )
+      end
+
+      refute Enum.any?(drain_tagged(:quirky_ev), &(&1.event == :tool_call_delta))
+    end
+
+    test "malformed whole-item output_item.done arguments suppress deltas and preserve retry and fallback" do
+      parent = self()
+
+      for bad_args <- ["{bad", nil, [], 42] do
+        bad_item = oai_fn_item(%{"arguments" => bad_args})
+        bad_sse = oai_done_sse(0, bad_item) <> oai_completed_sse([bad_item])
+        {attempts, plug} = retry_once_plug(bad_sse, oai_text_completed_sse("recovered term"))
+
+        assert {:ok, %{text: "recovered term"}} =
+                 Alloy.stream("hi", fn _ -> :ok end,
+                   provider:
+                     {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: plug]},
+                   max_retries: 1,
+                   retry_backoff_ms: 0,
+                   on_event: &send(parent, {:mal_term_ev, &1})
+                 )
+
+        assert :atomics.get(attempts, 1) == 2
+        refute Enum.any?(drain_tagged(:mal_term_ev), &(&1.event == :tool_call_delta))
+      end
+
+      # Also verify fallback eligibility with max_retries: 0
+      nil_item = oai_fn_item(%{"arguments" => nil})
+      fb_plug = sse_plug(oai_done_sse(0, nil_item) <> oai_completed_sse([nil_item]))
+      {:ok, fb_pid} = TestProvider.start_link([TestProvider.text_response("from fallback")])
+
+      assert {:ok, %{text: "from fallback"}} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider:
+                   {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: fb_plug]},
+                 fallback_providers: [{TestProvider, agent_pid: fb_pid}],
+                 max_retries: 0,
+                 on_event: &send(parent, {:fb_bad_ev, &1})
+               )
+
+      refute Enum.any?(drain_tagged(:fb_bad_ev), &(&1.event == :tool_call_delta))
+    end
+
+    test "headerless and deferred-call_id streams correlate on final call_id and retry if failed before resolution" do
+      parent = self()
+
+      # Headerless delta followed by response.completed resolves call_id (never item_id)
+      hl_item =
+        oai_fn_item(%{"id" => "fc_1", "call_id" => "call_1", "arguments" => ~s({"text":"hello"})})
+
+      hl_plug =
+        sse_plug(
+          oai_args_delta_sse(0, "fc_1", ~s({"text":"hello"})) <> oai_completed_sse([hl_item])
+        )
+
+      assert {:ok, %{messages: [msg]}} = oai_stream(hl_plug, parent, :hl_ev)
+
+      assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"text" => "hello"}}] =
+               msg.content
+
+      hl_deltas = tool_deltas(:hl_ev)
+      assert Enum.all?(hl_deltas, &(&1.id == "call_1" and &1.name == "echo"))
+      assert Enum.any?(hl_deltas, &(&1.arguments_delta == ~s({"text":"hello"})))
+
+      # output_item.added without call_id skips interim deltas and catches up on response.completed
+      late_added = %{"id" => "fc_1", "type" => "function_call", "name" => "echo"}
+
+      late_done =
+        oai_fn_item(%{"id" => "fc_1", "call_id" => "call_1", "arguments" => ~s({"x":1})})
+
+      late_plug =
+        sse_plug(
+          oai_added_sse(0, late_added) <>
+            oai_args_delta_sse(0, nil, ~s({"x":)) <>
+            oai_args_delta_sse(nil, "fc_1", "1}") <> oai_completed_sse([late_done])
+        )
+
+      assert {:ok, %{messages: [late_msg]}} = oai_stream(late_plug, parent, :late_ev)
+
+      assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"x" => 1}}] =
+               late_msg.content
+
+      late_deltas = tool_deltas(:late_ev)
+      assert Enum.all?(late_deltas, &(&1.id == "call_1" and &1.name == "echo"))
+      assert Enum.map_join(late_deltas, & &1.arguments_delta) == ~s({"x":1})
+
+      # Failure before call_id resolution does not flip chunks_emitted? and still retries
+      {attempts, fail_plug} =
+        retry_once_plug(
+          oai_added_sse(0, late_added) <>
+            oai_args_delta_sse(nil, "fc_1", ~s({"x":1})) <> oai_failed_sse(),
+          oai_text_completed_sse("recovered late")
+        )
+
+      assert {:ok, %{text: "recovered late"}} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider:
+                   {OpenAI, api_key: "sk-oai", model: "gpt-5.4", req_options: [plug: fail_plug]},
+                 max_retries: 1,
+                 retry_backoff_ms: 0,
+                 on_event: &send(parent, {:late_fail_ev, &1})
+               )
+
+      assert :atomics.get(attempts, 1) == 2
+      refute Enum.any?(drain_tagged(:late_fail_ev), &(&1.event == :tool_call_delta))
+    end
+
+    test "whole-item xAI calls, index-only deltas, map args, added prefixes, omitted item.id, and conflicting indices" do
+      parent = self()
+
+      # 1. Whole-item xAI function_call (zero argument delta events)
+      xai_item =
+        oai_fn_item(%{
+          "id" => "fc_xai",
+          "call_id" => "call_xai",
+          "arguments" => ~s({"text":"whole"})
+        })
+
+      xai_plug = sse_plug(oai_done_sse(0, xai_item) <> oai_completed_sse([xai_item]))
+
+      assert {:ok, %{messages: [xai_msg]}} =
+               XAI.stream(
+                 [Message.user("hi")],
+                 [],
+                 %{
+                   api_key: "sk-xai",
+                   model: "grok-3",
+                   req_options: [plug: xai_plug],
+                   on_event: &send(parent, {:xai_ev, &1})
+                 },
+                 fn _ -> :ok end
+               )
+
+      assert [%{type: "tool_use", id: "call_xai", name: "echo", input: %{"text" => "whole"}}] =
+               xai_msg.content
+
+      xai_deltas = tool_deltas(:xai_ev)
+      assert Enum.all?(xai_deltas, &(&1.id == "call_xai" and &1.name == "echo"))
+      assert Enum.map_join(xai_deltas, & &1.arguments_delta) == ~s({"text":"whole"})
+
+      # 2. Index-only delta, map-typed args (with/without .done), added prefix (immediate/deferred call_id,
+      #    with/without delta), and omitted item.id on .done all concatenate cleanly to {"x":1}
+      item_x1 = oai_fn_item(%{"id" => "fc_1", "call_id" => "call_1", "arguments" => ~s({"x":1})})
+      map_item = oai_fn_item(%{"id" => "fc_1", "call_id" => "call_1", "arguments" => %{"x" => 1}})
+
+      dedup_streams = [
+        # index-only delta after header
+        oai_added_sse(0, Map.delete(item_x1, "arguments")) <>
+          oai_args_delta_sse(0, nil, ~s({"x":1})) <>
+          oai_done_sse(0, item_x1) <> oai_completed_sse([item_x1]),
+        # map-typed args with and without output_item.done
+        oai_done_sse(0, map_item) <> oai_completed_sse([map_item]),
+        oai_completed_sse([map_item]),
+        # added prefix + delta (immediate and deferred call_id)
+        oai_added_sse(0, Map.put(item_x1, "arguments", ~s({"x":))) <>
+          oai_args_delta_sse(0, "fc_1", "1}") <>
+          oai_done_sse(0, item_x1) <> oai_completed_sse([item_x1]),
+        oai_added_sse(0, item_x1 |> Map.put("arguments", ~s({"x":)) |> Map.delete("call_id")) <>
+          oai_args_delta_sse(0, "fc_1", "1}") <>
+          oai_done_sse(0, item_x1) <> oai_completed_sse([item_x1]),
+        # added prefix directly to .done/.completed (immediate and deferred call_id)
+        oai_added_sse(0, Map.put(item_x1, "arguments", ~s({"x":))) <>
+          oai_done_sse(0, item_x1) <> oai_completed_sse([item_x1]),
+        oai_added_sse(0, item_x1 |> Map.put("arguments", ~s({"x":)) |> Map.delete("call_id")) <>
+          oai_done_sse(0, item_x1) <> oai_completed_sse([item_x1]),
+        # omitted optional item.id on output_item.done re-supplied on response.completed
+        oai_added_sse(0, Map.put(item_x1, "arguments", "")) <>
+          oai_done_sse(0, Map.delete(item_x1, "id")) <> oai_completed_sse([item_x1])
+      ]
+
+      for sse <- dedup_streams do
+        assert {:ok, %{messages: [msg]}} = oai_stream(sse_plug(sse), parent, :dedup_ev)
+        assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"x" => 1}}] = msg.content
+        deltas = tool_deltas(:dedup_ev)
+        assert Enum.all?(deltas, &(&1.id == "call_1" and &1.name == "echo"))
+        assert Jason.decode!(Enum.map_join(deltas, & &1.arguments_delta)) == %{"x" => 1}
+      end
+
+      # 3. Contradictory item_id / output_index delta across two calls is suppressed
+      c0 = oai_fn_item(%{"id" => "fc_0", "call_id" => "call_0", "arguments" => ~s({"ok":0})})
+      c1 = oai_fn_item(%{"id" => "fc_1", "call_id" => "call_1", "arguments" => ~s({"ok":1})})
+
+      conflict_plug =
+        sse_plug(
+          oai_added_sse(0, Map.put(c0, "arguments", "")) <>
+            oai_added_sse(1, Map.put(c1, "arguments", "")) <>
+            oai_args_delta_sse(1, "fc_0", ~s({"wrong":true})) <>
+            oai_args_delta_sse(0, "fc_0", ~s({"ok":0})) <>
+            oai_args_delta_sse(1, "fc_1", ~s({"ok":1})) <> oai_completed_sse([c0, c1])
+        )
+
+      assert {:ok, _} = oai_stream(conflict_plug, parent, :conflict_ev)
+      deltas = tool_deltas(:conflict_ev)
+      refute Enum.any?(deltas, &(&1.arguments_delta =~ "wrong"))
+      assert deltas |> Enum.filter(&(&1.id == "call_0")) |> Enum.all?(&(&1.index == 0))
+      assert deltas |> Enum.filter(&(&1.id == "call_1")) |> Enum.all?(&(&1.index == 1))
+    end
+  end
+
+  describe "Anthropic, Gemini, and OpenAICompat streaming guards" do
+    test "Anthropic empty tool_use id and negative index suppress deltas and preserve retries" do
+      parent = self()
+
+      ant_ok_sse =
+        sse_event("message_start", %{
+          "type" => "message_start",
+          "message" => %{"id" => "m2", "role" => "assistant", "usage" => %{"input_tokens" => 1}}
+        }) <>
+          sse_event("content_block_start", %{
+            "type" => "content_block_start",
+            "index" => 0,
+            "content_block" => %{"type" => "text", "text" => ""}
+          }) <>
+          sse_event("content_block_delta", %{
+            "type" => "content_block_delta",
+            "index" => 0,
+            "delta" => %{"type" => "text_delta", "text" => "recovered"}
+          }) <>
+          sse_event("content_block_stop", %{"type" => "content_block_stop", "index" => 0}) <>
+          sse_event("message_delta", %{
+            "type" => "message_delta",
+            "delta" => %{"stop_reason" => "end_turn"},
+            "usage" => %{"output_tokens" => 1}
+          }) <>
+          sse_event("message_stop", %{"type" => "message_stop"})
+
+      for {index, id} <- [{0, ""}, {-1, "toolu_neg"}] do
+        bad_sse =
+          sse_event("message_start", %{
+            "type" => "message_start",
+            "message" => %{"id" => "m1", "role" => "assistant", "usage" => %{"input_tokens" => 1}}
+          }) <>
+            sse_event("content_block_start", %{
+              "type" => "content_block_start",
+              "index" => index,
+              "content_block" => %{
+                "type" => "tool_use",
+                "id" => id,
+                "name" => "echo",
+                "input" => %{}
+              }
+            }) <>
+            sse_event("content_block_delta", %{
+              "type" => "content_block_delta",
+              "index" => index,
+              "delta" => %{"type" => "input_json_delta", "partial_json" => ~s({"text":"x"})}
+            }) <>
+            sse_event("error", %{
+              "type" => "error",
+              "error" => %{"type" => "overloaded_error", "message" => "busy"}
+            })
+
+        {attempts, plug} = retry_once_plug(bad_sse, ant_ok_sse)
+
+        assert {:ok, %{text: "recovered"}} =
+                 Alloy.stream("hi", fn _ -> :ok end,
+                   provider:
+                     {Anthropic,
+                      api_key: "sk-ant", model: "claude-sonnet-4-6", req_options: [plug: plug]},
+                   max_retries: 1,
+                   retry_backoff_ms: 0,
+                   on_event: &send(parent, {:ant_ev, &1})
+                 )
+
+        assert :atomics.get(attempts, 1) == 2
+        refute Enum.any?(drain_tagged(:ant_ev), &(&1.event == :tool_call_delta))
+      end
+    end
+
+    test "Gemini string-key and atom-key thinking_config in extra_body prevent duplicate thinkingConfig" do
+      parent = self()
+
+      gem_capture = fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:gem_body, Jason.decode!(raw)})
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(
+          200,
+          Jason.encode!(%{
+            "candidates" => [
+              %{"content" => %{"parts" => [%{"text" => "ok"}]}, "finishReason" => "STOP"}
+            ],
+            "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
+          })
+        )
+      end
+
+      for {extra_body, expected_budget} <- [
+            {%{"generationConfig" => %{"thinking_config" => %{"thinkingBudget" => 512}}}, 512},
+            {%{generationConfig: %{thinking_config: %{thinkingBudget: 256}}}, 256}
+          ] do
+        assert {:ok, _} =
+                 Gemini.complete(
+                   [Message.user("hi")],
+                   [],
+                   %{
+                     api_key: "sk-gem",
+                     model: "gemini-2.5-flash",
+                     reasoning: :high,
+                     extra_body: extra_body,
+                     req_options: [plug: gem_capture]
+                   }
+                 )
+
+        assert_received {:gem_body, %{"generationConfig" => gen_cfg}}
+        refute Map.has_key?(gen_cfg, "thinkingConfig")
+        assert gen_cfg["thinking_config"] == %{"thinkingBudget" => expected_budget}
+      end
+    end
+
+    test "Gemini UNEXPECTED_TOOL_CALL and MISSING_THOUGHT_SIGNATURE suppress deltas and preserve retry and fallback" do
+      parent = self()
+
+      gem_err_sse = fn reason ->
+        sse_data(%{
+          "candidates" => [
+            %{
+              "content" => %{
+                "role" => "model",
+                "parts" => [%{"functionCall" => %{"name" => "echo", "args" => %{"x" => 1}}}]
+              },
+              "finishReason" => reason
+            }
+          ],
+          "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
+        })
+      end
+
+      gem_ok_sse =
+        sse_data(%{
+          "candidates" => [
+            %{
+              "content" => %{"role" => "model", "parts" => [%{"text" => "gemini ok"}]},
+              "finishReason" => "STOP"
+            }
+          ],
+          "usageMetadata" => %{"promptTokenCount" => 1, "candidatesTokenCount" => 1}
+        })
+
+      {attempts, retry_plug} = retry_once_plug(gem_err_sse.("UNEXPECTED_TOOL_CALL"), gem_ok_sse)
+
+      assert {:ok, %{text: "gemini ok"}} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider:
+                   {Gemini,
+                    api_key: "sk-gem", model: "gemini-3.8-flash", req_options: [plug: retry_plug]},
+                 max_retries: 1,
+                 retry_backoff_ms: 0,
+                 on_event: &send(parent, {:gem_ev, &1})
+               )
+
+      assert :atomics.get(attempts, 1) == 2
+      refute Enum.any?(drain_tagged(:gem_ev), &(&1.event == :tool_call_delta))
+
+      for reason <- ["UNEXPECTED_TOOL_CALL", "MISSING_THOUGHT_SIGNATURE"] do
+        {:ok, fb_pid} = TestProvider.start_link([TestProvider.text_response("gem fallback")])
+
+        assert {:ok, %{text: "gem fallback"}} =
+                 Alloy.stream("hi", fn _ -> :ok end,
+                   provider:
+                     {Gemini,
+                      api_key: "sk-gem",
+                      model: "gemini-3.8-flash",
+                      req_options: [plug: sse_plug(gem_err_sse.(reason))]},
+                   fallback_providers: [{TestProvider, agent_pid: fb_pid}],
+                   max_retries: 0,
+                   on_event: &send(parent, {:gem_fb_ev, &1})
+                 )
+
+        refute Enum.any?(drain_tagged(:gem_fb_ev), &(&1.event == :tool_call_delta))
+      end
+    end
+
+    test "OpenAICompat malformed id and negative index suppress deltas and preserve retries" do
+      parent = self()
+
+      ok_sse =
+        sse_data(%{
+          "choices" => [
+            %{"index" => 0, "delta" => %{"content" => "recovered"}, "finish_reason" => nil}
+          ]
+        }) <>
+          sse_data(%{
+            "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}],
+            "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
+          }) <>
+          "data: [DONE]\n\n"
+
+      for bad_tc <- [
+            %{"index" => 0, "id" => %{}, "function" => %{"name" => "echo", "arguments" => ""}},
+            %{
+              "index" => -1,
+              "id" => "call_neg",
+              "function" => %{"name" => "echo", "arguments" => "{}"}
+            }
+          ] do
+        bad_sse =
+          sse_data(%{"choices" => [%{"index" => 0, "delta" => %{"tool_calls" => [bad_tc]}}]}) <>
+            sse_data(%{"error" => %{"type" => "server_error", "message" => "transient"}})
+
+        {attempts, plug} = retry_once_plug(bad_sse, ok_sse)
+
+        assert {:ok, %{text: "recovered"}} =
+                 Alloy.stream("hi", fn _ -> :ok end,
+                   provider:
+                     {OpenAICompat,
+                      api_url: "https://compat.example/v1",
+                      api_key: "sk-compat",
+                      model: "qwen3",
+                      req_options: [plug: plug]},
+                   max_retries: 1,
+                   retry_backoff_ms: 0,
+                   on_event: &send(parent, {:compat_ev, &1})
+                 )
+
+        assert :atomics.get(attempts, 1) == 2
+        refute Enum.any?(drain_tagged(:compat_ev), &(&1.event == :tool_call_delta))
+      end
+    end
+
+    test "OpenAICompat preserves pre-header argument prefixes and rejects conflicting id or name on an existing index" do
+      parent = self()
+
+      tc_chunk = fn tc ->
+        sse_data(%{"choices" => [%{"index" => 0, "delta" => %{"tool_calls" => [tc]}}]})
+      end
+
+      finish_sse =
+        sse_data(%{"choices" => [%{"index" => 0, "finish_reason" => "tool_calls"}]}) <>
+          "data: [DONE]\n\n"
+
+      # 1. Pre-header argument prefix combines cleanly once id + name arrive
+      prefix_sse =
+        tc_chunk.(%{"index" => 0, "function" => %{"arguments" => ~s({"x":)}}) <>
+          tc_chunk.(%{
+            "index" => 0,
+            "id" => "call_pref",
+            "function" => %{"name" => "echo", "arguments" => "1}"}
+          }) <>
+          finish_sse
+
+      assert {:ok, %{messages: [pref_msg]}} =
+               compat_stream(sse_plug(prefix_sse), parent, :pref_ev)
+
+      assert [%{type: "tool_use", id: "call_pref", name: "echo", input: %{"x" => 1}}] =
+               pref_msg.content
+
+      pref_deltas = tool_deltas(:pref_ev)
+      assert Enum.all?(pref_deltas, &(&1.id == "call_pref" and &1.name == "echo"))
+      assert Enum.map_join(pref_deltas, & &1.arguments_delta) == ~s({"x":1})
+
+      # 2. Conflicting id or function name on an existing index fails with :protocol_error
+      first_tc = %{
+        "index" => 0,
+        "id" => "call_a",
+        "function" => %{"name" => "read", "arguments" => ~s({"x":)}
+      }
+
+      for conflicting <- [
+            %{"index" => 0, "id" => "call_b", "function" => %{"arguments" => "1}"}},
+            %{"index" => 0, "function" => %{"name" => "delete", "arguments" => "1}"}},
+            %{
+              "index" => 0,
+              "id" => "call_b",
+              "function" => %{"name" => "delete", "arguments" => "1}"}
+            }
+          ] do
+        sse = tc_chunk.(first_tc) <> tc_chunk.(conflicting) <> finish_sse
+
+        assert {:error, %Error{kind: :protocol_error}} =
+                 compat_stream(sse_plug(sse), parent, :occ_ev)
+
+        assert Enum.all?(tool_deltas(:occ_ev), &(&1.id == "call_a" and &1.name == "read"))
+      end
+
+      # 3. Repeated identical or null/empty metadata continues to succeed
+      repeat_sse =
+        tc_chunk.(first_tc) <>
+          tc_chunk.(%{
+            "index" => 0,
+            "id" => "call_a",
+            "function" => %{"name" => "read", "arguments" => "1"}
+          }) <>
+          tc_chunk.(%{
+            "index" => 0,
+            "id" => nil,
+            "function" => %{"name" => "", "arguments" => "}"}
+          }) <>
+          finish_sse
+
+      assert {:ok, %{messages: [rep_msg]}} = compat_stream(sse_plug(repeat_sse), parent, :ocr_ev)
+
+      assert [%{type: "tool_use", id: "call_a", name: "read", input: %{"x" => 1}}] =
+               rep_msg.content
+
+      ocr_deltas = tool_deltas(:ocr_ev)
+      assert Enum.all?(ocr_deltas, &(&1.id == "call_a" and &1.name == "read"))
+      assert Jason.decode!(Enum.map_join(ocr_deltas, & &1.arguments_delta)) == %{"x" => 1}
+    end
+  end
+
+  defp oai_fn_item(overrides) do
+    Map.merge(
+      %{"type" => "function_call", "id" => "fc_1", "call_id" => "call_1", "name" => "echo"},
+      overrides
+    )
+  end
+
+  defp oai_added_sse(index, item) do
+    sse_event("response.output_item.added", %{
+      "type" => "response.output_item.added",
+      "output_index" => index,
+      "item" => item
+    })
+  end
+
+  defp oai_done_sse(index, item) do
+    sse_event("response.output_item.done", %{
+      "type" => "response.output_item.done",
+      "output_index" => index,
+      "item" => item
+    })
+  end
+
+  defp oai_args_delta_sse(index, item_id, delta) do
+    payload = %{"type" => "response.function_call_arguments.delta", "delta" => delta}
+    payload = if is_nil(index), do: payload, else: Map.put(payload, "output_index", index)
+    payload = if is_nil(item_id), do: payload, else: Map.put(payload, "item_id", item_id)
+    sse_event("response.function_call_arguments.delta", payload)
+  end
+
+  defp oai_text_delta_sse(delta) do
+    sse_event("response.output_text.delta", %{
+      "type" => "response.output_text.delta",
+      "delta" => delta
+    })
+  end
+
+  defp oai_completed_sse(output) do
+    sse_event("response.completed", %{
+      "type" => "response.completed",
+      "response" => %{
+        "id" => "resp_test",
+        "status" => "completed",
+        "output" => output,
+        "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
+      }
+    })
+  end
+
+  defp oai_text_completed_sse(text) do
+    oai_completed_sse([
+      %{
+        "type" => "message",
+        "role" => "assistant",
+        "content" => [%{"type" => "output_text", "text" => text}]
+      }
+    ])
+  end
+
+  defp oai_failed_sse(code \\ "server_error", message \\ "transient") do
+    sse_event("response.failed", %{
+      "type" => "response.failed",
+      "response" => %{
+        "status" => "failed",
+        "error" => %{"code" => code, "message" => message}
+      }
+    })
+  end
+
+  defp retry_once_plug(first_sse, second_sse) do
+    attempts = :atomics.new(1, signed: false)
+
+    plug = fn conn ->
+      sse = if :atomics.add_get(attempts, 1, 1) == 1, do: first_sse, else: second_sse
+
+      conn
+      |> Plug.Conn.put_resp_content_type("text/event-stream")
+      |> Plug.Conn.send_resp(200, sse)
+    end
+
+    {attempts, plug}
+  end
+
+  defp oai_stream(plug, parent, tag) do
+    OpenAI.stream(
+      [Message.user("hi")],
+      [],
+      %{
+        api_key: "sk-oai",
+        model: "gpt-5.4",
+        req_options: [plug: plug],
+        on_event: &send(parent, {tag, &1})
+      },
+      fn _ -> :ok end
+    )
+  end
+
+  defp compat_stream(plug, parent, tag) do
+    OpenAICompat.stream(
+      [Message.user("hi")],
+      [],
+      %{
+        api_url: "https://compat.example/v1",
+        api_key: "sk-compat",
+        model: "compat-model",
+        req_options: [plug: plug],
+        on_event: &send(parent, {tag, &1})
+      },
+      fn _ -> :ok end
+    )
+  end
+
+  defp tool_deltas(tag) do
+    drain_tagged(tag)
+    |> Enum.filter(&match?({:tool_call_delta, _}, &1))
+    |> Enum.map(fn {:tool_call_delta, p} -> p end)
   end
 
   defp drain_tagged(tag, acc \\ []) do
@@ -3821,6 +2339,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   end
 
   defp sse_event(event, payload), do: "event: #{event}\ndata: #{Jason.encode!(payload)}\n\n"
+  defp sse_data(payload), do: "data: #{Jason.encode!(payload)}\n\n"
 
   defp collect_events(acc \\ []) do
     receive do

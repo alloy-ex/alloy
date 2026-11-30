@@ -47,8 +47,9 @@ harness:
 
 ## Consequences
 
-- `alloy` drops from 57 to 45 `lib/` files (~21.2k → ~16.5k lines) and carries
-  zero OS subprocess or POSIX signal-group code.
+- `alloy` drops from ~21.2k to ~16.7k lines across `lib/` (with `Turn` and
+  `Executor` decomposed into cohesive internal modules) and carries zero OS
+  subprocess or POSIX signal-group code.
 - Breaking changes are documented in `docs/upgrading-to-0.17.md`; downstream
   apps that want Codex, local coding tools, or `/memories` own them or mount
   them through `Alloy.Provider` and `Alloy.Tool` without modifying `alloy`.
