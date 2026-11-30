@@ -47,8 +47,9 @@ harness:
 
 ## Consequences
 
-- `alloy` drops from ~21.2k to ~16.7k lines across `lib/` (with `Turn` and
-  `Executor` decomposed into cohesive internal modules) and carries zero OS
+- `alloy` drops from ~21.2k to ~16.9k lines across `lib/` (with large core,
+  provider, HTTP, compaction, config, and validation modules decomposed into
+  cohesive internal modules under strict Credo defaults) and carries zero OS
   subprocess or POSIX signal-group code.
 - Breaking changes are documented in `docs/upgrading-to-0.17.md`; downstream
   apps that want Codex, local coding tools, or `/memories` own them or mount

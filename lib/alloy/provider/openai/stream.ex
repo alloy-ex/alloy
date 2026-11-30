@@ -9,6 +9,7 @@ defmodule Alloy.Provider.OpenAI.Stream do
   # on the terminal response event.
 
   alias Alloy.Provider.{Error, HTTP, OpenAI}
+  alias Alloy.Provider.OpenAI.Response
 
   @terminal_events ["response.completed", "response.incomplete", "response.failed"]
 
@@ -287,26 +288,13 @@ defmodule Alloy.Provider.OpenAI.Stream do
   defp flush_completed_calls(%{has_on_event?: false}, _response), do: :ok
 
   defp flush_completed_calls(acc, %{"output" => output} = response) when is_list(output) do
-    if OpenAI.parse_output_mode(response) == :refusal do
+    if Response.parse_output_mode(response) == :refusal do
       :ok
     else
       _ =
         output
         |> Enum.with_index()
-        |> Enum.reduce(acc, fn
-          {%{"type" => "function_call"} = item, idx}, current ->
-            call_id = Map.get(item, "call_id") || item["id"]
-            name = item["name"]
-
-            if valid_call_header?(idx, call_id, name) do
-              emit_call_item(current, item, item["id"], call_id, idx, name, "response.completed")
-            else
-              current
-            end
-
-          _other, current ->
-            current
-        end)
+        |> Enum.reduce(acc, &maybe_emit_completed_call/2)
 
       :ok
     end
@@ -314,11 +302,24 @@ defmodule Alloy.Provider.OpenAI.Stream do
 
   defp flush_completed_calls(_acc, _response), do: :ok
 
+  defp maybe_emit_completed_call({%{"type" => "function_call"} = item, idx}, current) do
+    call_id = Map.get(item, "call_id") || item["id"]
+    name = item["name"]
+
+    if valid_call_header?(idx, call_id, name) do
+      emit_call_item(current, item, item["id"], call_id, idx, name, "response.completed")
+    else
+      current
+    end
+  end
+
+  defp maybe_emit_completed_call(_other, current), do: current
+
   defp build_stream_response(%{stream_error: %Error{} = error}), do: {:error, error}
   defp build_stream_response(%{sticky_error: %Error{} = error}), do: {:error, error}
 
   defp build_stream_response(%{response: response} = acc) when is_map(response) do
-    with {:ok, parsed} <- OpenAI.parse_response(response) do
+    with {:ok, parsed} <- Response.parse(response) do
       :ok = flush_completed_calls(acc, response)
       {:ok, parsed}
     end

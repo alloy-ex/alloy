@@ -6,57 +6,10 @@ defmodule Alloy.Agent.Config do
   updated through `Alloy.Agent.State.prepare/2` in middleware.
   """
 
+  alias Alloy.Agent.Config.Validator
   alias Alloy.Cancel
-  alias Alloy.Context.Compactor
-  alias Alloy.Internal.Sanitize
   alias Alloy.ModelMetadata
   alias Alloy.OutputSchema
-
-  @options [
-    :tool_concurrency,
-    :tool_validation,
-    :stop_after_tool,
-    :output_schema,
-    :reasoning,
-    :cancel_token,
-    :steering,
-    :follow_up,
-    :provider,
-    :tools,
-    :system_prompt,
-    :max_turns,
-    :max_tokens,
-    :max_retries,
-    :retry_backoff_ms,
-    :timeout_ms,
-    :tool_timeout,
-    :middleware,
-    :compaction,
-    :working_directory,
-    :context,
-    :on_compaction,
-    :fallback_providers,
-    :code_execution,
-    :model_metadata_overrides,
-    :model_catalog,
-    :until_tool
-  ]
-
-  @runtime_options [:pubsub, :subscribe, :max_pending, :on_shutdown]
-
-  # The summary prompts are optional because a bare `%Config{}` omits them;
-  # `from_opts/1` always fills them and the Compactor falls back to its
-  # defaults when they are absent.
-  @compaction_keys [
-    :reserve_tokens,
-    :keep_recent_tokens,
-    :fallback,
-    :clear_tool_results,
-    :keep_recent_tool_results,
-    :summary_system_prompt,
-    :summary_prompt
-  ]
-  @compaction_keys_by_name Map.new(@compaction_keys, &{Atom.to_string(&1), &1})
 
   @type compaction :: %{
           optional(:summary_system_prompt) => String.t(),
@@ -152,11 +105,11 @@ defmodule Alloy.Agent.Config do
   """
   @spec from_opts(keyword()) :: t()
   def from_opts(opts) when is_list(opts) do
-    validate_option_names!(opts)
-    {provider_mod, provider_config} = parse_provider(opts[:provider])
-    provider_config = prepare_provider_config!(provider_config, provider_mod)
+    Validator.validate_option_names!(opts)
+    {provider_mod, provider_config} = Validator.parse_provider(opts[:provider])
 
-    model_metadata_overrides = normalize_model_metadata_overrides(opts[:model_metadata_overrides])
+    model_metadata_overrides =
+      Validator.normalize_model_metadata_overrides(opts[:model_metadata_overrides])
 
     model_catalog =
       Alloy.ModelCatalog.validate!(Keyword.get(opts, :model_catalog, ModelMetadata))
@@ -172,8 +125,8 @@ defmodule Alloy.Agent.Config do
         max_tokens_explicit?
       )
 
-    {compaction, compaction_explicit} = resolve_compaction(opts[:compaction], max_tokens)
-    tools = Keyword.get(opts, :tools, [])
+    {compaction, compaction_explicit} =
+      Validator.resolve_compaction(opts[:compaction], max_tokens)
 
     system_prompt = opts[:system_prompt]
     tool_validation = Keyword.get(opts, :tool_validation, :required)
@@ -187,66 +140,74 @@ defmodule Alloy.Agent.Config do
     %__MODULE__{
       provider: provider_mod,
       provider_config: provider_config,
-      tools: tools,
+      tools: Keyword.get(opts, :tools, []),
       system_prompt:
-        require_opt_shape!(
+        Validator.require_opt_shape!(
           is_nil(system_prompt) or is_binary(system_prompt),
           system_prompt,
           "system_prompt must be a string or nil"
         ),
-      max_turns: validate_pos_integer!(Keyword.get(opts, :max_turns, 25), :max_turns),
+      max_turns: Validator.validate_pos_integer!(Keyword.get(opts, :max_turns, 25), :max_turns),
       max_tokens: max_tokens,
       max_tokens_explicit?: max_tokens_explicit?,
-      max_retries: validate_non_neg_integer!(Keyword.get(opts, :max_retries, 3), :max_retries),
+      max_retries:
+        Validator.validate_non_neg_integer!(Keyword.get(opts, :max_retries, 3), :max_retries),
       retry_backoff_ms:
-        validate_non_neg_integer!(Keyword.get(opts, :retry_backoff_ms, 1_000), :retry_backoff_ms),
-      timeout_ms: validate_timeout_ms!(Keyword.get(opts, :timeout_ms, 120_000)),
+        Validator.validate_non_neg_integer!(
+          Keyword.get(opts, :retry_backoff_ms, 1_000),
+          :retry_backoff_ms
+        ),
+      timeout_ms: Validator.validate_timeout_ms!(Keyword.get(opts, :timeout_ms, 120_000)),
       tool_timeout:
-        validate_pos_integer!(Keyword.get(opts, :tool_timeout, 120_000), :tool_timeout),
-      tool_concurrency: validate_tool_concurrency!(Keyword.get(opts, :tool_concurrency)),
+        Validator.validate_pos_integer!(Keyword.get(opts, :tool_timeout, 120_000), :tool_timeout),
+      tool_concurrency:
+        Validator.validate_tool_concurrency!(Keyword.get(opts, :tool_concurrency)),
       tool_validation:
-        require_opt!(
+        Validator.require_opt!(
           tool_validation in [:required, :schema],
           tool_validation,
           "tool_validation must be :required or :schema"
         ),
       stop_after_tool:
-        validate_optional_non_empty_string!(
+        Validator.validate_optional_non_empty_string!(
           Keyword.get(opts, :stop_after_tool),
           "stop_after_tool must be a nonempty tool name"
         ),
       output_schema: OutputSchema.normalize!(Keyword.get(opts, :output_schema)),
       reasoning: Alloy.Provider.normalize_reasoning!(Keyword.get(opts, :reasoning)),
       cancel_token:
-        require_opt_shape!(
+        Validator.require_opt_shape!(
           is_nil(cancel_token) or Cancel.valid?(cancel_token),
           cancel_token,
           "cancel_token must be an Alloy.Cancel struct or nil"
         ),
       steering:
-        require_opt_shape!(
+        Validator.require_opt_shape!(
           is_nil(steering) or is_function(steering, 1),
           steering,
           "steering must be a 1-arity function or nil"
         ),
       follow_up:
-        require_opt_shape!(
+        Validator.require_opt_shape!(
           is_nil(follow_up) or is_function(follow_up, 1),
           follow_up,
           "follow_up must be a 1-arity function or nil"
         ),
       middleware:
-        resolve_middleware(
-          validate_middleware!(Keyword.get(opts, :middleware, [])),
+        Validator.resolve_middleware(
+          Validator.validate_middleware!(Keyword.get(opts, :middleware, [])),
           opts[:compaction]
         ),
       compaction: compaction,
       compaction_explicit: compaction_explicit,
       working_directory:
-        validate_non_empty_string!(Keyword.get(opts, :working_directory, "."), :working_directory),
-      context: require_opt_shape!(is_map(context), context, "context must be a map"),
+        Validator.validate_non_empty_string!(
+          Keyword.get(opts, :working_directory, "."),
+          :working_directory
+        ),
+      context: Validator.require_opt_shape!(is_map(context), context, "context must be a map"),
       on_compaction:
-        require_opt!(
+        Validator.require_opt!(
           is_nil(on_compaction) or is_function(on_compaction, 2),
           on_compaction,
           "on_compaction must be a 2-arity function or nil"
@@ -254,9 +215,9 @@ defmodule Alloy.Agent.Config do
       fallback_providers:
         opts
         |> Keyword.get(:fallback_providers, [])
-        |> validate_fallback_providers!(),
+        |> Validator.validate_fallback_providers!(),
       code_execution:
-        require_opt!(
+        Validator.require_opt!(
           is_boolean(code_execution),
           code_execution,
           "code_execution must be a boolean"
@@ -264,192 +225,11 @@ defmodule Alloy.Agent.Config do
       model_metadata_overrides: model_metadata_overrides,
       model_catalog: model_catalog,
       until_tool:
-        validate_optional_non_empty_string!(
+        Validator.validate_optional_non_empty_string!(
           Keyword.get(opts, :until_tool),
           "until_tool must be a nonempty string or nil"
         )
     }
-  end
-
-  defp require_opt!(true, value, _msg), do: value
-
-  defp require_opt!(false, value, msg),
-    do: raise(ArgumentError, "#{msg}, got: #{Sanitize.inspect_bounded(value)}")
-
-  defp require_opt_shape!(true, value, _msg), do: value
-
-  defp require_opt_shape!(false, value, msg),
-    do: raise(ArgumentError, "#{msg}, got: #{Sanitize.shape_summary(value)}")
-
-  defp validate_timeout_ms!(:infinity), do: :infinity
-
-  defp validate_timeout_ms!(value),
-    do:
-      require_opt!(
-        is_integer(value) and value > 0,
-        value,
-        "timeout_ms must be a positive integer or :infinity"
-      )
-
-  defp validate_pos_integer!(value, field),
-    do:
-      require_opt!(is_integer(value) and value > 0, value, "#{field} must be a positive integer")
-
-  defp validate_non_neg_integer!(value, field),
-    do:
-      require_opt!(
-        is_integer(value) and value >= 0,
-        value,
-        "#{field} must be a non-negative integer"
-      )
-
-  defp validate_non_empty_string!(value, field),
-    do:
-      require_opt!(
-        is_binary(value) and byte_size(value) > 0,
-        value,
-        "#{field} must be a nonempty string"
-      )
-
-  defp validate_optional_non_empty_string!(nil, _msg), do: nil
-
-  defp validate_optional_non_empty_string!(value, msg),
-    do: require_opt!(is_binary(value) and byte_size(value) > 0, value, msg)
-
-  defp validate_tool_concurrency!(nil), do: nil
-
-  defp validate_tool_concurrency!(value),
-    do:
-      require_opt!(
-        is_integer(value) and value > 0,
-        value,
-        "tool_concurrency must be a positive integer"
-      )
-
-  defp validate_middleware!(value) do
-    require_opt_shape!(
-      is_list(value) and Enum.all?(value, &valid_module_atom?/1),
-      value,
-      "middleware must be a list of module atoms"
-    )
-  end
-
-  defp validate_fallback_providers!(value) do
-    require_opt_shape!(is_list(value), value, "fallback_providers must be a list")
-    |> Enum.map(&parse_fallback_provider/1)
-  end
-
-  defp valid_module_atom?(mod), do: is_atom(mod) and not is_nil(mod) and not is_boolean(mod)
-
-  # A misspelt or removed option used to be ignored silently, which hides
-  # mistakes such as a budget or tool list that never applies.
-  defp validate_option_names!(opts) do
-    case opts |> Keyword.drop(@options) |> Keyword.keys() |> Enum.uniq() do
-      [] -> :ok
-      unknown -> raise ArgumentError, unknown_options_message(unknown)
-    end
-  end
-
-  defp unknown_options_message(unknown) do
-    case Enum.filter(unknown, &(&1 in @runtime_options)) do
-      [] ->
-        "unknown options #{inspect(unknown)}. Valid options: #{inspect(@options)} " <>
-          "(Alloy.run/2 and Alloy.stream/3 also take :messages and :on_event)."
-
-      runtime ->
-        "#{inspect(runtime)} belong to the agent server, which moved to the " <>
-          "alloy_agent package; pass them to AlloyAgent.start_link/1. " <>
-          "All unknown options: #{inspect(unknown)}"
-    end
-  end
-
-  # Default compaction budgets the inputs prepared by caller middleware.
-  # Explicitly listing the compactor preserves the caller's chosen order.
-  defp resolve_middleware(middleware, false) do
-    if Compactor in middleware do
-      raise ArgumentError,
-            "compaction: false conflicts with Alloy.Context.Compactor in :middleware; " <>
-              "remove one of them"
-    end
-
-    middleware
-  end
-
-  defp resolve_middleware(middleware, _compaction) do
-    if Compactor in middleware, do: middleware, else: middleware ++ [Compactor]
-  end
-
-  defp reject_misplaced_options!(provider_config) do
-    if Map.has_key?(provider_config, :output_schema) or
-         Map.has_key?(provider_config, "output_schema") do
-      raise ArgumentError,
-            "pass :output_schema as a top-level Alloy.run/2 option, not inside provider config"
-    end
-
-    provider_config
-  end
-
-  defp validate_provider_auth!(provider_config, provider) do
-    case Map.get(provider_config, :api_key) do
-      fun when is_function(fun, 0) ->
-        require_origin_key!(
-          provider_config,
-          provider,
-          "uses a function :api_key and must also set a non-empty string :origin_key for account isolation"
-        )
-
-      fun when is_function(fun) ->
-        raise ArgumentError,
-              "provider #{inspect(provider)} :api_key callback must be a 0-arity function"
-
-      _other ->
-        if Map.get(provider_config, :auth_scheme) == :bearer do
-          require_origin_key!(
-            provider_config,
-            provider,
-            "uses auth_scheme: :bearer and must also set a non-empty string :origin_key so rotating bearer tokens preserve account provenance"
-          )
-        else
-          validate_optional_origin_key!(provider_config, provider)
-        end
-    end
-  end
-
-  defp validate_optional_origin_key!(provider_config, provider) do
-    case Map.fetch(provider_config, :origin_key) do
-      :error ->
-        provider_config
-
-      {:ok, nil} ->
-        provider_config
-
-      {:ok, key} when is_binary(key) and byte_size(key) > 0 ->
-        provider_config
-
-      {:ok, _invalid} ->
-        raise ArgumentError,
-              "provider #{inspect(provider)} :origin_key must be a non-empty string when set"
-    end
-  end
-
-  defp validate_provider_reasoning!(provider_config) do
-    case Map.fetch(provider_config, :reasoning) do
-      :error ->
-        provider_config
-
-      {:ok, value} ->
-        Map.put(provider_config, :reasoning, Alloy.Provider.normalize_reasoning!(value))
-    end
-  end
-
-  defp require_origin_key!(provider_config, provider, detail) do
-    origin_key = Map.get(provider_config, :origin_key)
-
-    unless is_binary(origin_key) and byte_size(origin_key) > 0 do
-      raise ArgumentError, "provider #{inspect(provider)} #{detail}"
-    end
-
-    provider_config
   end
 
   @doc """
@@ -460,8 +240,7 @@ defmodule Alloy.Agent.Config do
   """
   @spec with_provider(t(), module() | {module(), keyword() | map()}) :: t()
   def with_provider(%__MODULE__{} = config, provider) do
-    {provider_mod, provider_config} = parse_provider(provider)
-    provider_config = prepare_provider_config!(provider_config, provider_mod)
+    {provider_mod, provider_config} = Validator.parse_provider(provider)
 
     max_tokens =
       if config.max_tokens_explicit? do
@@ -475,28 +254,11 @@ defmodule Alloy.Agent.Config do
       end
 
     compaction =
-      Map.merge(config.compaction, %{
-        reserve_tokens:
-          resolve_compaction_field(
-            config.compaction.reserve_tokens,
-            config.compaction_explicit.reserve_tokens,
-            default_reserve_tokens(max_tokens)
-          ),
-        keep_recent_tokens:
-          resolve_compaction_field(
-            config.compaction.keep_recent_tokens,
-            config.compaction_explicit.keep_recent_tokens,
-            default_keep_recent_tokens(max_tokens)
-          ),
-        summary_system_prompt:
-          Map.get(
-            config.compaction,
-            :summary_system_prompt,
-            Compactor.default_summary_system_prompt()
-          ),
-        summary_prompt:
-          Map.get(config.compaction, :summary_prompt, Compactor.default_summary_prompt())
-      })
+      Validator.update_compaction_for_budget(
+        config.compaction,
+        config.compaction_explicit,
+        max_tokens
+      )
 
     %{
       config
@@ -507,48 +269,6 @@ defmodule Alloy.Agent.Config do
     }
   end
 
-  defp parse_provider(entry), do: parse_provider_entry(entry, "provider", [])
-
-  defp parse_fallback_provider(entry) do
-    {mod, cfg} = parse_provider_entry(entry, "fallback provider", %{})
-    {mod, prepare_provider_config!(cfg, mod)}
-  end
-
-  defp prepare_provider_config!(provider_config, provider_mod) do
-    provider_config
-    |> normalize_provider_config()
-    |> reject_misplaced_options!()
-    |> validate_provider_auth!(provider_mod)
-    |> validate_provider_reasoning!()
-  end
-
-  defp parse_provider_entry({mod, cfg}, _label, _default)
-       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod) and
-              (is_list(cfg) or is_map(cfg)),
-       do: {mod, cfg}
-
-  defp parse_provider_entry(mod, _label, default)
-       when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
-       do: {mod, default}
-
-  defp parse_provider_entry(other, label, _default) do
-    raise ArgumentError,
-          "#{label} must be a module or {module, config} tuple, got: #{format_invalid_provider(other)}"
-  end
-
-  defp format_invalid_provider({mod, _config}), do: "{#{Sanitize.shape_summary(mod)}, ...}"
-  defp format_invalid_provider(other), do: Sanitize.shape_summary(other)
-
-  defp normalize_provider_config(config) when is_map(config), do: config
-  defp normalize_provider_config(config) when is_list(config), do: Map.new(config)
-
-  defp normalize_model_metadata_overrides(overrides) when is_map(overrides), do: overrides
-
-  defp normalize_model_metadata_overrides(overrides) when is_list(overrides),
-    do: Map.new(overrides)
-
-  defp normalize_model_metadata_overrides(_), do: %{}
-
   defp resolve_max_tokens(
          opts,
          provider_config,
@@ -557,7 +277,7 @@ defmodule Alloy.Agent.Config do
          max_tokens_explicit?
        ) do
     if max_tokens_explicit? do
-      opts |> Keyword.fetch!(:max_tokens) |> validate_pos_integer!(:max_tokens)
+      opts |> Keyword.fetch!(:max_tokens) |> Validator.validate_pos_integer!(:max_tokens)
     else
       provider_config
       |> model_name()
@@ -581,100 +301,5 @@ defmodule Alloy.Agent.Config do
 
   defp default_max_tokens(_model_name, _model_metadata_overrides, model_catalog) do
     Alloy.ModelCatalog.default_window(model_catalog)
-  end
-
-  defp resolve_compaction(raw_compaction, max_tokens) do
-    compaction = normalize_compaction(raw_compaction)
-
-    explicit = %{
-      reserve_tokens: Map.has_key?(compaction, :reserve_tokens),
-      keep_recent_tokens: Map.has_key?(compaction, :keep_recent_tokens)
-    }
-
-    fallback = Map.get(compaction, :fallback, :truncate)
-    clear_tool_results = Map.get(compaction, :clear_tool_results, true)
-
-    summary_system_prompt =
-      Map.get(compaction, :summary_system_prompt, Compactor.default_summary_system_prompt())
-
-    summary_prompt = Map.get(compaction, :summary_prompt, Compactor.default_summary_prompt())
-
-    resolved = %{
-      reserve_tokens:
-        if(explicit.reserve_tokens,
-          do: validate_pos_integer!(compaction.reserve_tokens, :reserve_tokens),
-          else: default_reserve_tokens(max_tokens)
-        ),
-      keep_recent_tokens:
-        if(explicit.keep_recent_tokens,
-          do: validate_pos_integer!(compaction.keep_recent_tokens, :keep_recent_tokens),
-          else: default_keep_recent_tokens(max_tokens)
-        ),
-      fallback:
-        require_opt!(fallback == :truncate, fallback, "compaction fallback must be :truncate"),
-      clear_tool_results:
-        require_opt!(
-          is_boolean(clear_tool_results),
-          clear_tool_results,
-          "clear_tool_results must be a boolean"
-        ),
-      keep_recent_tool_results:
-        compaction
-        |> Map.get(:keep_recent_tool_results, 3)
-        |> validate_non_neg_integer!(:keep_recent_tool_results),
-      summary_system_prompt:
-        require_opt!(
-          is_binary(summary_system_prompt),
-          summary_system_prompt,
-          "summary_system_prompt must be a string"
-        ),
-      summary_prompt:
-        require_opt!(is_binary(summary_prompt), summary_prompt, "summary_prompt must be a string")
-    }
-
-    {resolved, explicit}
-  end
-
-  defp normalize_compaction(nil), do: %{}
-  defp normalize_compaction(false), do: %{}
-
-  defp normalize_compaction(compaction) when is_map(compaction),
-    do: normalize_compaction_map(compaction)
-
-  defp normalize_compaction(compaction) when is_list(compaction),
-    do: normalize_compaction_map(Map.new(compaction))
-
-  defp normalize_compaction(other) do
-    raise ArgumentError,
-          "compaction must be a keyword list or map, got: #{Sanitize.inspect_bounded(other)}"
-  end
-
-  defp normalize_compaction_map(map) do
-    Map.new(map, fn {key, value} -> {compaction_key!(key), value} end)
-  end
-
-  # String keys are matched against the whitelist instead of converted, so
-  # untrusted config cannot create atoms.
-  defp compaction_key!(key) when key in @compaction_keys, do: key
-
-  defp compaction_key!(key) do
-    case Map.fetch(@compaction_keys_by_name, key) do
-      {:ok, known} ->
-        known
-
-      :error ->
-        raise ArgumentError, "unsupported compaction option: #{Sanitize.inspect_bounded(key)}"
-    end
-  end
-
-  defp resolve_compaction_field(current_value, true, _default_value), do: current_value
-  defp resolve_compaction_field(_current_value, false, default_value), do: default_value
-
-  defp default_reserve_tokens(max_tokens) do
-    min(16_384, max(1, div(max_tokens, 10)))
-  end
-
-  defp default_keep_recent_tokens(max_tokens) do
-    min(20_000, max(1, div(max_tokens, 8)))
   end
 end

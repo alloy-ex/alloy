@@ -33,22 +33,12 @@ defmodule Alloy.Context.Compactor do
 
   alias Alloy.Agent.State
   alias Alloy.Cancel
-  alias Alloy.Context.Compactor.{Estimator, Summary}
+  alias Alloy.Context.Compactor.{Estimator, Summary, Trim}
   alias Alloy.Internal.Sanitize
   alias Alloy.{Message, Middleware}
   alias Alloy.Provider.Error
 
   require Logger
-
-  @default_keep_recent 10
-  @truncate_length 200
-
-  @cleared_prefix "[tool result cleared: "
-
-  # A shrunk tool result keeps at least this much of its beginning; the
-  # marker appended after it is about this long.
-  @min_kept_result_bytes 2_000
-  @truncation_marker_bytes 64
 
   @doc false
   @spec default_summary_system_prompt() :: String.t()
@@ -162,18 +152,7 @@ defmodule Alloy.Context.Compactor do
         {:unchanged, state}
 
       true ->
-        compacted = compact_messages_in_state(state, messages, opts)
-
-        cond do
-          compacted.status == :cancelled ->
-            {:unchanged, compacted}
-
-          Cancel.cancelled?(compacted.config.cancel_token) ->
-            {:unchanged, cancel_compaction_state(compacted, messages, nil)}
-
-          true ->
-            {:compacted, compacted}
-        end
+        finish_maybe_compact(compact_messages_in_state(state, messages, opts), messages)
     end
   end
 
@@ -187,19 +166,19 @@ defmodule Alloy.Context.Compactor do
   the assistant message that made the call, so it may hold more than N messages.
 
   ## Options
-    * `:keep_recent` - minimum number of recent messages to preserve (default #{@default_keep_recent})
+    * `:keep_recent` - minimum number of recent messages to preserve (default 10)
   """
   @spec compact_messages([Message.t()], keyword()) :: [Message.t()]
-  def compact_messages(messages, opts \\ []) do
-    keep_recent = Keyword.get(opts, :keep_recent, @default_keep_recent)
-    count = length(messages)
+  defdelegate compact_messages(messages, opts \\ []), to: Trim
 
-    if count <= keep_recent + 1 do
-      messages
+  defp finish_maybe_compact(%State{status: :cancelled} = compacted, _messages),
+    do: {:unchanged, compacted}
+
+  defp finish_maybe_compact(compacted, messages) do
+    if Cancel.cancelled?(compacted.config.cancel_token) do
+      {:unchanged, cancel_compaction_state(compacted, messages, nil)}
     else
-      {first, middle, recent} = split_messages(messages, keep_recent)
-      compacted_middle = Enum.flat_map(middle, &compact_message/1)
-      [first | compacted_middle] ++ recent
+      {:compacted, compacted}
     end
   end
 
@@ -217,27 +196,6 @@ defmodule Alloy.Context.Compactor do
       %State{} = state -> state
     end
   end
-
-  # Splits messages into {first, middle, recent} for truncation compaction.
-  # The middle slice is what gets compacted; first and recent are preserved.
-  defp split_messages([first | rest], keep_recent) do
-    {middle, recent} = Enum.split(rest, max(length(rest) - keep_recent, 0))
-    {middle, recent} = extend_to_round_start(middle, recent)
-    {first, middle, recent}
-  end
-
-  # A kept tool result needs the assistant tool call before it, so the kept
-  # window never starts in the middle of a tool round.
-  defp extend_to_round_start(middle, [head | _] = recent) when middle != [] do
-    if Summary.tool_result_message?(head) do
-      {earlier, [call]} = Enum.split(middle, -1)
-      extend_to_round_start(earlier, [call | recent])
-    else
-      {middle, recent}
-    end
-  end
-
-  defp extend_to_round_start(middle, recent), do: {middle, recent}
 
   defp compact_messages_in_state(%State{} = state, messages, opts) do
     original = messages
@@ -286,144 +244,10 @@ defmodule Alloy.Context.Compactor do
 
     messages =
       messages
-      |> strip_thinking(manual_thinking?(state))
-      |> fit_tool_results(state, force_shrink?)
+      |> Trim.strip_thinking(Trim.manual_thinking?(state))
+      |> Trim.fit_tool_results(state, force_shrink?)
 
     %{state | messages: messages}
-  end
-
-  defp strip_thinking(messages, false = _manual?), do: Enum.flat_map(messages, &drop_thinking/1)
-
-  defp strip_thinking(messages, true = _manual?) do
-    {settled, in_flight} = Enum.split(messages, in_flight_start(messages))
-    Enum.flat_map(settled, &drop_thinking/1) ++ in_flight
-  end
-
-  # extra_body is merged into the request with its keys stringified, so the
-  # caller may have written either form.
-  defp manual_thinking?(%State{config: %{provider_config: provider_config}}) do
-    case Map.get(provider_config, :extra_body) do
-      %{"thinking" => thinking} -> manual_type?(thinking)
-      %{thinking: thinking} -> manual_type?(thinking)
-      _extra_body -> false
-    end
-  end
-
-  defp manual_type?(%{"type" => "enabled"}), do: true
-  defp manual_type?(%{type: "enabled"}), do: true
-  defp manual_type?(_thinking), do: false
-
-  # The turn in progress is everything after the last real user message; a
-  # conversation that ends with one has no turn in progress.
-  defp in_flight_start(messages) do
-    messages
-    |> Enum.with_index(1)
-    |> Enum.reduce(0, fn {message, next_index}, start ->
-      if Summary.real_user_message?(message), do: next_index, else: start
-    end)
-  end
-
-  # A message left with no content would be rejected, and a message holding
-  # only thinking says nothing once the thinking is gone.
-  defp drop_thinking(%Message{content: []}), do: []
-
-  defp drop_thinking(%Message{content: blocks} = message) when is_list(blocks) do
-    case Enum.reject(blocks, &Estimator.thinking_block?/1) do
-      ^blocks -> [message]
-      [] -> []
-      kept -> [%{message | content: kept}]
-    end
-  end
-
-  defp drop_thinking(message), do: [message]
-
-  # Last resort when the compacted request is still over budget, typically
-  # one huge result in the round in progress: shrink the largest retained
-  # tool results, keeping their beginning and a marker, until it fits.
-  # Under forced overflow recovery, when clearing and summarization could not
-  # change the messages at all (e.g. a single turn with dense code/CJK tool
-  # output that fooled the bytes/4 estimate), shrink large tool results
-  # unconditionally so the retry makes progress.
-  defp fit_tool_results(messages, %State{} = state, force_shrink?) do
-    case Estimator.request_tokens(messages, state) - Estimator.budget_tokens(state) do
-      overflow when overflow > 0 ->
-        shrink_tool_results(messages, overflow * 4)
-
-      _fits when force_shrink? ->
-        force_shrink_tool_results(messages)
-
-      _fits ->
-        messages
-    end
-  end
-
-  defp force_shrink_tool_results(messages) do
-    shrinkable = shrinkable_results(messages)
-
-    total_reducible =
-      Enum.reduce(shrinkable, 0, fn {_pos, bytes}, acc ->
-        acc + max(bytes - @min_kept_result_bytes - @truncation_marker_bytes, 0)
-      end)
-
-    if total_reducible > 0 do
-      shrink_tool_results(messages, max(div(total_reducible, 2), 1))
-    else
-      messages
-    end
-  end
-
-  defp shrink_tool_results(messages, excess_bytes) do
-    {targets, _remaining} =
-      messages
-      |> shrinkable_results()
-      |> Enum.sort_by(fn {_position, bytes} -> bytes end, :desc)
-      |> Enum.reduce_while({%{}, excess_bytes}, fn {position, bytes}, {targets, remaining} ->
-        keep = max(@min_kept_result_bytes, bytes - remaining - @truncation_marker_bytes)
-        targets = Map.put(targets, position, keep)
-        remaining = remaining - (bytes - keep - @truncation_marker_bytes)
-        if remaining > 0, do: {:cont, {targets, remaining}}, else: {:halt, {targets, remaining}}
-      end)
-
-    messages
-    |> Enum.with_index()
-    |> Enum.map(fn {message, message_index} ->
-      shrink_results_in_message(message, message_index, targets)
-    end)
-  end
-
-  defp shrinkable_results(messages) do
-    for {%Message{content: blocks}, message_index} when is_list(blocks) <-
-          Enum.with_index(messages),
-        {%{type: type, content: content}, block_index} <- Enum.with_index(blocks),
-        type in ["tool_result", "server_tool_result"],
-        is_binary(content),
-        byte_size(content) > @min_kept_result_bytes + @truncation_marker_bytes do
-      {{message_index, block_index}, byte_size(content)}
-    end
-  end
-
-  defp shrink_results_in_message(%Message{content: blocks} = message, message_index, targets)
-       when is_list(blocks) do
-    blocks =
-      blocks
-      |> Enum.with_index()
-      |> Enum.map(fn {block, block_index} ->
-        case Map.fetch(targets, {message_index, block_index}) do
-          {:ok, keep} -> %{block | content: truncate_result(block.content, keep)}
-          :error -> block
-        end
-      end)
-
-    %{message | content: blocks}
-  end
-
-  defp shrink_results_in_message(message, _message_index, _targets), do: message
-
-  defp truncate_result(content, keep_bytes) do
-    head = Sanitize.cap_bytes(content, keep_bytes)
-
-    head <>
-      "\n\n[tool result truncated: kept #{byte_size(head)} of #{byte_size(content)} bytes]"
   end
 
   defp maybe_clear_tool_results(
@@ -444,23 +268,17 @@ defmodule Alloy.Context.Compactor do
     telemetry_turn = Keyword.get(opts, :turn, turn + 1)
 
     {cleared_messages, cleared} =
-      clear_tool_results(messages,
+      Trim.clear_tool_results(messages,
         keep_recent_tokens: keep_recent_tokens,
         keep_recent_tool_results: keep_recent_tool_results
       )
 
     if cleared.results_cleared > 0 do
-      :telemetry.execute(
-        [:alloy, :compaction, :cleared],
-        cleared,
-        %{turn: telemetry_turn}
-      )
+      :telemetry.execute([:alloy, :compaction, :cleared], cleared, %{turn: telemetry_turn})
 
-      if Estimator.within_reserve?(cleared_messages, state) do
-        {:done, cleared_messages}
-      else
-        {:continue, cleared_messages}
-      end
+      if Estimator.within_reserve?(cleared_messages, state),
+        do: {:done, cleared_messages},
+        else: {:continue, cleared_messages}
     else
       {:continue, messages}
     end
@@ -481,21 +299,24 @@ defmodule Alloy.Context.Compactor do
   defp do_summarize_or_fallback(state, messages, keep_recent_tokens, opts) do
     case Summary.prepare(messages, keep_recent_tokens) do
       {:ok, prepared} ->
-        fire_on_compaction(prepared.messages_to_summarize, state)
-
-        if Cancel.cancelled?(state.config.cancel_token) do
-          {:cancelled, state, nil}
-        else
-          {result, usage} = Summary.summarize(prepared, state, opts)
-          state = State.merge_usage(state, usage)
-
-          handle_summary_result(result, state, prepared, messages)
-        end
+        summarize_prepared(state, prepared, messages, opts)
 
       :noop ->
         if Cancel.cancelled?(state.config.cancel_token),
           do: {:cancelled, state, nil},
-          else: {:ok, state, fallback_compact(state, messages)}
+          else: {:ok, state, Trim.fallback_compact(state, messages)}
+    end
+  end
+
+  defp summarize_prepared(state, prepared, messages, opts) do
+    fire_on_compaction(prepared.messages_to_summarize, state)
+
+    if Cancel.cancelled?(state.config.cancel_token) do
+      {:cancelled, state, nil}
+    else
+      {result, usage} = Summary.summarize(prepared, state, opts)
+      state = State.merge_usage(state, usage)
+      handle_summary_result(result, state, prepared, messages)
     end
   end
 
@@ -512,125 +333,20 @@ defmodule Alloy.Context.Compactor do
     if Cancel.cancelled?(state.config.cancel_token) do
       {:cancelled, state, nil}
     else
-      case result do
-        {:ok, summary_text} ->
-          {:ok, state, [prepared.first, Summary.build_message(summary_text) | prepared.recent]}
-
-        {:error, reason} ->
-          Logger.warning(
-            "summary compaction failed, falling back to truncation: #{Sanitize.inspect_bounded(reason)}"
-          )
-
-          {:ok, state, fallback_compact(state, messages)}
-      end
+      apply_summary_outcome(result, state, prepared, messages)
     end
   end
 
-  defp clear_tool_results(messages, opts) do
-    keep_recent_tokens = Keyword.fetch!(opts, :keep_recent_tokens)
-    keep_recent_tool_results = Keyword.fetch!(opts, :keep_recent_tool_results)
-
-    case old_message_bounds(messages, keep_recent_tokens) do
-      nil ->
-        {messages, %{results_cleared: 0, bytes_cleared: 0}}
-
-      {first_old, last_old} ->
-        keep_positions =
-          messages
-          |> tool_result_positions()
-          |> Enum.take(-keep_recent_tool_results)
-          |> MapSet.new()
-
-        messages
-        |> Enum.with_index()
-        |> Enum.map_reduce(%{results_cleared: 0, bytes_cleared: 0}, fn {message, message_index},
-                                                                       acc ->
-          if message_index >= first_old and message_index <= last_old do
-            clear_tool_results_in_message(message, message_index, keep_positions, acc)
-          else
-            {message, acc}
-          end
-        end)
-    end
+  defp apply_summary_outcome({:ok, summary_text}, state, prepared, _messages) do
+    {:ok, state, [prepared.first, Summary.build_message(summary_text) | prepared.recent]}
   end
 
-  defp old_message_bounds([_first | rest], keep_recent_tokens) do
-    {previous_summary, tail} = Summary.pop_existing(rest)
-    offset = if previous_summary, do: 2, else: 1
+  defp apply_summary_outcome({:error, reason}, state, _prepared, messages) do
+    Logger.warning(
+      "summary compaction failed, falling back to truncation: #{Sanitize.inspect_bounded(reason)}"
+    )
 
-    if tail == [] do
-      nil
-    else
-      cut_index = Summary.find_cut_point(tail, keep_recent_tokens)
-      if cut_index > 0, do: {offset, offset + cut_index - 1}, else: nil
-    end
-  end
-
-  defp old_message_bounds(_, _keep_recent_tokens), do: nil
-
-  defp tool_result_positions(messages) do
-    for {%Message{content: blocks}, message_index} when is_list(blocks) <-
-          Enum.with_index(messages),
-        {%{type: type}, block_index} <- Enum.with_index(blocks),
-        type in ["tool_result", "server_tool_result"] do
-      {message_index, block_index}
-    end
-  end
-
-  defp clear_tool_results_in_message(
-         %Message{content: blocks} = message,
-         message_index,
-         keep_positions,
-         acc
-       )
-       when is_list(blocks) do
-    {blocks, acc} =
-      blocks
-      |> Enum.with_index()
-      |> Enum.map_reduce(acc, fn
-        # Clearing it again would replace the original size with the size of
-        # the marker and change bytes the provider has already cached.
-        {%{content: @cleared_prefix <> _} = block, _block_index}, acc ->
-          {block, acc}
-
-        {%{type: type} = block, block_index}, acc
-        when type in ["tool_result", "server_tool_result"] ->
-          if MapSet.member?(keep_positions, {message_index, block_index}) do
-            {block, acc}
-          else
-            bytes = content_bytes(block)
-
-            {
-              %{block | content: "#{@cleared_prefix}#{bytes} bytes]"},
-              %{
-                results_cleared: acc.results_cleared + 1,
-                bytes_cleared: acc.bytes_cleared + bytes
-              }
-            }
-          end
-
-        {block, _block_index}, acc ->
-          {block, acc}
-      end)
-
-    {%{message | content: blocks}, acc}
-  end
-
-  defp clear_tool_results_in_message(message, _message_index, _keep_positions, acc),
-    do: {message, acc}
-
-  defp content_bytes(%{content: content}) when is_binary(content), do: byte_size(content)
-  defp content_bytes(%{content: content}), do: content |> inspect() |> byte_size()
-  defp content_bytes(_block), do: 0
-
-  # The turn in progress is always kept whole, so its tool calls and results
-  # stay together. If it is too large on its own, fit_tool_results/3 shrinks
-  # its biggest results afterwards.
-  defp fallback_compact(%State{config: %{compaction: %{fallback: :truncate}}}, messages) do
-    count = length(messages)
-    in_flight_count = count - in_flight_start(messages)
-    keep_recent = max(min(@default_keep_recent, max(1, count - 2)), in_flight_count)
-    compact_messages(messages, keep_recent: keep_recent)
+    {:ok, state, Trim.fallback_compact(state, messages)}
   end
 
   # Fires the on_compaction callback with the messages that are about to be
@@ -666,40 +382,4 @@ defmodule Alloy.Context.Compactor do
   end
 
   defp fire_on_compaction(_, _), do: :ok
-
-  defp compact_message(%Message{content: blocks} = msg) when is_list(blocks) do
-    compacted_blocks =
-      Enum.map(blocks, fn
-        %{type: type} = block when type in ["tool_result", "server_tool_result"] ->
-          %{block | content: "[compacted]"}
-
-        %{type: "thinking", signature: signature} when is_binary(signature) ->
-          nil
-
-        %{type: "redacted_thinking"} ->
-          nil
-
-        %{type: "thinking", thinking: text} = block when byte_size(text) > @truncate_length ->
-          %{block | thinking: String.slice(text, 0, @truncate_length) <> "..."}
-
-        block ->
-          block
-      end)
-      |> Enum.reject(&is_nil/1)
-
-    case compacted_blocks do
-      [] -> []
-      kept -> [%{msg | content: kept}]
-    end
-  end
-
-  defp compact_message(%Message{role: :assistant, content: text} = msg) when is_binary(text) do
-    if String.length(text) > @truncate_length do
-      [%{msg | content: String.slice(text, 0, @truncate_length) <> "..."}]
-    else
-      [msg]
-    end
-  end
-
-  defp compact_message(msg), do: [msg]
 end
