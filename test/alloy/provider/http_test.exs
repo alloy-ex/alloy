@@ -64,7 +64,7 @@ defmodule Alloy.Provider.HTTPTest do
   defmodule CustomReqProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, config) do
       req_options = Map.get(config, :req_options, [])
 

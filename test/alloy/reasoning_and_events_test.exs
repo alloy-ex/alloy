@@ -14,7 +14,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule UpdateReasoningMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_completion, %{turn: 0} = state) do
       State.prepare(state, reasoning: :low)
     end
@@ -25,7 +25,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule HaltTurn2Middleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_completion, %{turn: 1}), do: {:halt, "stop before turn 2"}
     def call(_hook, state), do: state
   end
@@ -33,7 +33,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule RaiseAfterToolCallMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_tool_call, %{config: %{context: %{current_tool_call: %{name: "fast_fail"}}}}) do
       raise "after_tool_boom"
     end
@@ -44,7 +44,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule RaiseBeforeCompletionMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_completion, _state), do: raise("turn_exploded")
     def call(_hook, state), do: state
   end
@@ -52,7 +52,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule RaiseAfterCompletionMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_completion, _state), do: raise("after_completion_boom")
     def call(_hook, state), do: state
   end
@@ -60,7 +60,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule RaiseOnErrorMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:on_error, _state), do: raise("on_error_boom")
     def call(_hook, state), do: state
   end
@@ -68,7 +68,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule ShrinkOverflowMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:on_context_overflow, state) do
       %{state | messages: [Alloy.Message.user("shrunk")]}
     end
@@ -79,7 +79,7 @@ defmodule Alloy.ReasoningAndEventsTest do
   defmodule CaptureReasoningProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, config) do
       send(config.test_pid, {:captured_reasoning, config.label, Map.get(config, :reasoning)})
 

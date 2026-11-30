@@ -36,31 +36,35 @@ defmodule Alloy.OwnedWorker do
           exit(reason)
       after
         0 ->
-          cond do
-            Cancel.cancelled?(cancel_token) ->
-              Process.demonitor(caller_ref, [:flush])
-              :cancelled
-
-            Deadline.expired?(deadline) ->
-              Process.demonitor(caller_ref, [:flush])
-              :timeout
-
-            true ->
-              callers = [self() | Process.get(:"$callers", [])]
-              owner = self()
-              done_ref = make_ref()
-
-              worker =
-                spawn_link(fn ->
-                  Process.put(:"$callers", callers)
-                  restore_caller_context(caller_ctx)
-                  run_worker(owner, done_ref, deadline, cancel_token, fun)
-                end)
-
-              await_worker(caller_ref, worker, done_ref, deadline, cancel_token)
-          end
+          start_owner_worker(caller_ref, caller_ctx, deadline, cancel_token, fun)
       end
     end)
+  end
+
+  defp start_owner_worker(caller_ref, caller_ctx, deadline, cancel_token, fun) do
+    cond do
+      Cancel.cancelled?(cancel_token) ->
+        Process.demonitor(caller_ref, [:flush])
+        :cancelled
+
+      Deadline.expired?(deadline) ->
+        Process.demonitor(caller_ref, [:flush])
+        :timeout
+
+      true ->
+        callers = [self() | Process.get(:"$callers", [])]
+        owner = self()
+        done_ref = make_ref()
+
+        worker =
+          spawn_link(fn ->
+            Process.put(:"$callers", callers)
+            restore_caller_context(caller_ctx)
+            run_worker(owner, done_ref, deadline, cancel_token, fun)
+          end)
+
+        await_worker(caller_ref, worker, done_ref, deadline, cancel_token)
+    end
   end
 
   # Gracefully signals the owner to brutally kill and await its worker before

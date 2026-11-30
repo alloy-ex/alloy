@@ -1078,7 +1078,7 @@ defmodule Alloy.OutputSchemaTest do
       defmodule CustomSchemaProvider do
         @behaviour Alloy.Provider
 
-        @impl true
+        @impl Alloy.Provider
         def complete(_messages, _tool_defs, config) do
           send(config.test_pid, {:custom_config, config})
 

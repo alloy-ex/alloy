@@ -271,7 +271,7 @@ defmodule Alloy.Agent.ConfigTest do
   describe "compaction middleware" do
     defmodule Logging do
       @behaviour Alloy.Middleware
-      @impl true
+      @impl Alloy.Middleware
       def call(_hook, state), do: state
     end
 

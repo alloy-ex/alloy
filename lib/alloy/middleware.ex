@@ -91,13 +91,15 @@ defmodule Alloy.Middleware do
     if cancelled_state?(state) do
       State.cancel(state)
     else
-      Enum.reduce_while(state.config.middleware, state, fn middleware, acc ->
-        if cancelled_state?(acc) do
-          {:halt, State.cancel(acc)}
-        else
-          run_hook_step(middleware, hook, acc)
-        end
-      end)
+      Enum.reduce_while(state.config.middleware, state, &reduce_hook(&1, hook, &2))
+    end
+  end
+
+  defp reduce_hook(middleware, hook, acc) do
+    if cancelled_state?(acc) do
+      {:halt, State.cancel(acc)}
+    else
+      run_hook_step(middleware, hook, acc)
     end
   end
 
@@ -160,16 +162,21 @@ defmodule Alloy.Middleware do
       :cancelled
     else
       result =
-        Enum.reduce_while(state.config.middleware, {:edit, tool_call}, fn middleware,
-                                                                          {:edit, current} ->
-          if Cancel.cancelled?(state.config.cancel_token) do
-            {:halt, :cancelled}
-          else
-            run_before_tool_call_step(middleware, state, tool_call, current)
-          end
-        end)
+        Enum.reduce_while(
+          state.config.middleware,
+          {:edit, tool_call},
+          &reduce_before_tool_call(&1, state, tool_call, &2)
+        )
 
       if result == {:edit, tool_call}, do: :ok, else: result
+    end
+  end
+
+  defp reduce_before_tool_call(middleware, state, tool_call, {:edit, current}) do
+    if Cancel.cancelled?(state.config.cancel_token) do
+      {:halt, :cancelled}
+    else
+      run_before_tool_call_step(middleware, state, tool_call, current)
     end
   end
 

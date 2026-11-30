@@ -10,13 +10,13 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CustomCancelledProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, config) do
       Cancel.cancel(config.alloy_cancel_token)
       {:error, %Error{kind: :cancelled, message: "custom cancel guidance"}}
     end
 
-    @impl true
+    @impl Alloy.Provider
     def stream(_messages, _tools, config, on_chunk) do
       on_chunk.("partial")
       Cancel.cancel(config.alloy_cancel_token)
@@ -59,7 +59,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule AfterToolExecutionRecorder do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_tool_execution, state) do
       if pid = state.config.context[:test_pid], do: send(pid, :after_tool_execution_ran)
       state
@@ -91,7 +91,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule HaltAfterToolExecutionMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_tool_execution, _state), do: {:halt, "stop after tool"}
     def call(_hook, state), do: state
   end
@@ -99,7 +99,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelAndHaltAtHookMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if state.config.context[:cancel_at_hook] == hook do
         Cancel.cancel(state.config.cancel_token)
@@ -113,7 +113,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CustomStatusCancelledMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if state.config.context[:status_cancel_at_hook] == hook do
         %{state | status: :cancelled}
@@ -126,7 +126,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule MustNotRunMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if pid = state.config.context[:test_pid], do: send(pid, {:second_middleware_ran, hook})
       state
@@ -136,7 +136,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelEmptySummaryProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tool_defs, config) do
       Cancel.cancel(config.cancel_token)
 
@@ -152,7 +152,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule BlockSecondToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(
           :before_tool_call,
           %{config: %{context: %{current_tool_call: %{name: "step_b"}}}} = state
@@ -229,7 +229,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelDuringBeforeToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_tool_call, state) do
       Cancel.cancel(state.config.cancel_token)
 
@@ -246,7 +246,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule AlwaysBlockBeforeToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_tool_call, state) do
       if pid = state.config.context[:test_pid], do: send(pid, :always_block_ran)
       {:block, "must not bypass policy"}
@@ -258,7 +258,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule RecordingProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(messages, _tool_defs, %{agent_pid: pid, record_pid: record_pid} = config) do
       send(record_pid, {:recorded_messages, messages})
       if config[:cancel_on_complete], do: Cancel.cancel(config.cancel_on_complete)
@@ -269,7 +269,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule FailingThenFallbackProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tool_defs, config) do
       :atomics.add(config.attempts, 1, 1)
       if config[:cancel_on_attempt], do: Cancel.cancel(config.cancel_on_attempt)

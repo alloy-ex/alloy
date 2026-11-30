@@ -48,22 +48,22 @@ defmodule Alloy.Tool.ExecutorTest do
 
   defmodule StructuredTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "structured"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "Returns structured data alongside text"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{}}
 
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx) do
       {:ok, "Found 2 agents", %{agents: [%{name: "atlas"}, %{name: "researcher"}]}}
     end
 
-    @impl true
+    @impl Alloy.Tool
     def allowed_callers, do: [:human, :code_execution]
 
-    @impl true
+    @impl Alloy.Tool
     def result_type, do: :structured
   end
 

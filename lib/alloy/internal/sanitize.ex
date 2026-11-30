@@ -102,19 +102,15 @@ defmodule Alloy.Internal.Sanitize do
       else: "unexpected tuple"
   end
 
+  def exit_summary({inner, []}, max_bytes) when is_exception(inner),
+    do: exception_summary(inner, max_bytes)
+
+  def exit_summary({inner, []}, _max_bytes) when is_atom(inner), do: inspect(inner)
+
   def exit_summary({inner, stack}, max_bytes) when is_list(stack) do
     cond do
       stacktrace?(stack) ->
-        case Exception.normalize(:error, inner, stack) do
-          %ErlangError{original: orig} -> exit_summary(orig, max_bytes)
-          exception -> exception_summary(exception, max_bytes)
-        end
-
-      stack == [] and is_exception(inner) ->
-        exception_summary(inner, max_bytes)
-
-      stack == [] and is_atom(inner) ->
-        inspect(inner)
+        normalize_stack_exit(inner, stack, max_bytes)
 
       is_atom(inner) ->
         "{#{inspect(inner)}, ...}"
@@ -148,6 +144,13 @@ defmodule Alloy.Internal.Sanitize do
   def exit_summary(reason, _max_bytes) when is_list(reason), do: "unexpected list"
   def exit_summary(reason, _max_bytes) when is_binary(reason), do: "unexpected binary"
   def exit_summary(_other, _max_bytes), do: "unexpected term"
+
+  defp normalize_stack_exit(inner, stack, max_bytes) do
+    case Exception.normalize(:error, inner, stack) do
+      %ErlangError{original: orig} -> exit_summary(orig, max_bytes)
+      exception -> exception_summary(exception, max_bytes)
+    end
+  end
 
   # Returns a bounded, value-safe outer shape summary for error messages on
   # untrusted or potentially secret-bearing terms (provider tuples, config

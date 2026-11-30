@@ -8,7 +8,7 @@ defmodule Alloy.TestingTest do
   defmodule SentinelProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, config) do
       send(config.owner, :sentinel_called)
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("sentinel")], usage: %{}}}

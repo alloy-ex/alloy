@@ -1747,21 +1747,20 @@ defmodule Alloy.Provider.GeminiTest do
   end
 
   defp config_with_sse_stream(chunks) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn = Plug.Conn.send_chunked(conn, 200)
+
+      Enum.reduce(chunks, conn, fn chunk, conn ->
+        {:ok, conn} = Plug.Conn.chunk(conn, chunk)
+        conn
+      end)
+    end)
+
     %{
       api_key: "gem-test-key",
       model: "gemini-2.5-flash",
       max_tokens: 4096,
       req_options: [plug: {Req.Test, __MODULE__}, retry: false]
     }
-    |> tap(fn _ ->
-      Req.Test.stub(__MODULE__, fn conn ->
-        conn = Plug.Conn.send_chunked(conn, 200)
-
-        Enum.reduce(chunks, conn, fn chunk, conn ->
-          {:ok, conn} = Plug.Conn.chunk(conn, chunk)
-          conn
-        end)
-      end)
-    end)
   end
 end

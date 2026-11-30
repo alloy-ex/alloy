@@ -93,7 +93,12 @@ defmodule Alloy.Provider.Error do
     "PERMISSION_DENIED" => :auth
   }
 
-  @quota_labels ~w(insufficient_quota billing_hard_limit_reached credit_balance_exhausted subscription_sharing_usage_limit_exceeded)
+  @quota_labels [
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "credit_balance_exhausted",
+    "subscription_sharing_usage_limit_exceeded"
+  ]
 
   @overflow_phrases [
     "prompt is too long",
@@ -104,7 +109,13 @@ defmodule Alloy.Provider.Error do
     "maximum prompt length"
   ]
 
-  @http_date_regex ~r/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/
+  @http_date_regex ~r/
+    ^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\x20
+    (\d{2})\x20
+    (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\x20
+    (\d{4})\x20
+    (\d{2}:\d{2}:\d{2})\x20GMT$
+  /x
 
   @http_months %{
     "Jan" => "01",
@@ -275,10 +286,7 @@ defmodule Alloy.Provider.Error do
 
   defp classify(status, type, code, message) do
     cond do
-      status != 429 and (overflow_code?(code) or overflow_code?(type)) ->
-        :context_overflow
-
-      status != 429 and not server_status?(status) and overflow?(code, message) ->
+      context_overflow?(status, type, code, message) ->
         :context_overflow
 
       quota?(type) or quota?(code) ->
@@ -287,6 +295,13 @@ defmodule Alloy.Provider.Error do
       true ->
         Map.get(@kinds_by_label, code) || Map.get(@kinds_by_label, type) || by_status(status)
     end
+  end
+
+  defp context_overflow?(429, _type, _code, _message), do: false
+
+  defp context_overflow?(status, type, code, message) do
+    overflow_code?(code) or overflow_code?(type) or
+      (not server_status?(status) and overflow?(code, message))
   end
 
   defp overflow_code?("context_length_exceeded"), do: true

@@ -282,22 +282,26 @@ defmodule Alloy.Tool.Executor do
   defp tag_tool_calls(state, calls) do
     result =
       Enum.reduce_while(calls, {:ok, []}, fn call, {:ok, acc} ->
-        if Cancel.cancelled?(state.config.cancel_token) do
-          {:cont, {:ok, [{:execute, call} | acc]}}
-        else
-          case Middleware.run_before_tool_call(state, call) do
-            :ok -> {:cont, {:ok, [{:execute, call} | acc]}}
-            :cancelled -> {:cont, {:ok, [{:execute, call} | acc]}}
-            {:edit, modified_call} -> {:cont, {:ok, [{:execute, modified_call} | acc]}}
-            {:block, reason} -> {:cont, {:ok, [{:blocked, call, reason} | acc]}}
-            {:halted, reason} -> {:halt, {:halted, reason}}
-          end
-        end
+        tag_tool_call(state, call, acc)
       end)
 
     case result do
       {:ok, tagged} -> {:ok, Enum.reverse(tagged)}
       other -> other
+    end
+  end
+
+  defp tag_tool_call(state, call, acc) do
+    if Cancel.cancelled?(state.config.cancel_token) do
+      {:cont, {:ok, [{:execute, call} | acc]}}
+    else
+      case Middleware.run_before_tool_call(state, call) do
+        :ok -> {:cont, {:ok, [{:execute, call} | acc]}}
+        :cancelled -> {:cont, {:ok, [{:execute, call} | acc]}}
+        {:edit, modified_call} -> {:cont, {:ok, [{:execute, modified_call} | acc]}}
+        {:block, reason} -> {:cont, {:ok, [{:blocked, call, reason} | acc]}}
+        {:halted, reason} -> {:halt, {:halted, reason}}
+      end
     end
   end
 end

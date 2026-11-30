@@ -108,7 +108,7 @@ defmodule Alloy.Provider.OpenAICompat do
           optional(:req_options) => keyword()
         }
 
-  @impl true
+  @impl Alloy.Provider
   @spec complete([Message.t()], [Provider.tool_def()], config()) ::
           {:ok, Provider.completion_response()} | {:error, term()}
   def complete(messages, tool_defs, config) do
@@ -127,7 +127,7 @@ defmodule Alloy.Provider.OpenAICompat do
     end
   end
 
-  @impl true
+  @impl Alloy.Provider
   @spec stream([Message.t()], [Provider.tool_def()], config(), (String.t() -> :ok)) ::
           {:ok, Provider.completion_response()} | {:error, term()}
   def stream(messages, tool_defs, config, on_chunk) when is_function(on_chunk, 1) do
@@ -232,50 +232,13 @@ defmodule Alloy.Provider.OpenAICompat do
 
   defp format_message(%Message{role: :assistant, content: blocks})
        when is_list(blocks) do
-    tool_calls =
-      blocks
-      |> Enum.filter(&(is_map(&1) and &1[:type] == "tool_use"))
-      |> Enum.map(fn call ->
-        tc = %{
-          "id" => call.id,
-          "type" => "function",
-          "function" => %{
-            "name" => call.name,
-            "arguments" => Jason.encode!(call.input)
-          }
-        }
-
-        # Echo Gemini 3.x thought signatures back for multi-turn tool calls.
-        # Required or the API returns 400 (PR #24).
-        case Map.get(call, :thought_signature) do
-          nil -> tc
-          sig -> Map.put(tc, "extra_content", %{"google" => %{"thought_signature" => sig}})
-        end
-      end)
-
-    text_parts =
-      blocks
-      |> Enum.filter(&(is_map(&1) and &1[:type] == "text" and is_binary(&1[:text])))
-      |> Enum.map_join("\n", & &1[:text])
+    tool_calls = format_assistant_tool_calls(blocks)
+    text_parts = extract_assistant_text(blocks)
+    reasoning_content = extract_assistant_reasoning(blocks)
 
     msg =
       %{"role" => "assistant", "content" => if(text_parts == "", do: nil, else: text_parts)}
       |> HTTP.maybe_put_unless_empty_list("tool_calls", tool_calls)
-
-    # Thinking modes (DeepSeek, Kimi, GLM) need earlier reasoning back to
-    # keep continuity; DeepSeek rejects a tool loop without it (HTTP 400).
-    # Skip blocks sourced from array-of-parts content (e.g. Mistral Magistral),
-    # whose API rejects unknown top-level assistant keys like reasoning_content.
-    reasoning_text =
-      blocks
-      |> Enum.filter(fn block ->
-        is_map(block) and block[:type] == "thinking" and
-          Map.get(block, :source) not in ["content_part", :content_part] and
-          is_binary(block[:thinking])
-      end)
-      |> Enum.map_join("\n", & &1[:thinking])
-
-    reasoning_content = if reasoning_text == "", do: nil, else: reasoning_text
 
     [HTTP.maybe_put(msg, "reasoning_content", reasoning_content)]
   end
@@ -294,6 +257,55 @@ defmodule Alloy.Provider.OpenAICompat do
       parts = blocks |> Enum.map(&format_user_content_block/1) |> Enum.reject(&is_nil/1)
       [%{"role" => "user", "content" => parts}]
     end
+  end
+
+  defp format_assistant_tool_calls(blocks) do
+    blocks
+    |> Enum.filter(&(is_map(&1) and &1[:type] == "tool_use"))
+    |> Enum.map(&format_assistant_tool_call/1)
+  end
+
+  defp format_assistant_tool_call(call) do
+    tc = %{
+      "id" => call.id,
+      "type" => "function",
+      "function" => %{
+        "name" => call.name,
+        "arguments" => Jason.encode!(call.input)
+      }
+    }
+
+    # Echo Gemini 3.x thought signatures back for multi-turn tool calls.
+    # Required or the API returns 400 (PR #24).
+    case Map.get(call, :thought_signature) do
+      nil -> tc
+      sig -> Map.put(tc, "extra_content", %{"google" => %{"thought_signature" => sig}})
+    end
+  end
+
+  defp extract_assistant_text(blocks) do
+    blocks
+    |> Enum.filter(&(is_map(&1) and &1[:type] == "text" and is_binary(&1[:text])))
+    |> Enum.map_join("\n", & &1[:text])
+  end
+
+  # Thinking modes (DeepSeek, Kimi, GLM) need earlier reasoning back to
+  # keep continuity; DeepSeek rejects a tool loop without it (HTTP 400).
+  # Skip blocks sourced from array-of-parts content (e.g. Mistral Magistral),
+  # whose API rejects unknown top-level assistant keys like reasoning_content.
+  defp extract_assistant_reasoning(blocks) do
+    reasoning_text =
+      blocks
+      |> Enum.filter(&echoable_thinking_block?/1)
+      |> Enum.map_join("\n", & &1[:thinking])
+
+    if reasoning_text == "", do: nil, else: reasoning_text
+  end
+
+  defp echoable_thinking_block?(block) do
+    is_map(block) and block[:type] == "thinking" and
+      Map.get(block, :source) not in ["content_part", :content_part] and
+      is_binary(block[:thinking])
   end
 
   defp format_user_content_block(%{type: "text", text: text}),

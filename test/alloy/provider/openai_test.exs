@@ -12,7 +12,7 @@ defmodule Alloy.Provider.OpenAITest do
   defmodule SwitchToOpenAIMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_completion, %{turn: 1} = state) do
       State.prepare(state, provider: state.config.context.next_provider)
     end

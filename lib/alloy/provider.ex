@@ -208,12 +208,14 @@ defmodule Alloy.Provider do
 
       map.effort not in @reasoning_efforts ->
         invalid_reasoning(
-          "Invalid :reasoning :effort: expected one of #{inspect(@reasoning_efforts)}, got #{Sanitize.inspect_bounded(map.effort)}"
+          "Invalid :reasoning :effort: expected one of #{inspect(@reasoning_efforts)}, " <>
+            "got #{Sanitize.inspect_bounded(map.effort)}"
         )
 
       Map.get(map, :display) not in @reasoning_displays ->
         invalid_reasoning(
-          "Invalid :reasoning :display: expected :summarized, :omitted, or nil, got #{Sanitize.inspect_bounded(Map.get(map, :display))}"
+          "Invalid :reasoning :display: expected :summarized, :omitted, or nil, " <>
+            "got #{Sanitize.inspect_bounded(Map.get(map, :display))}"
         )
 
       true ->
@@ -224,7 +226,8 @@ defmodule Alloy.Provider do
 
   def normalize_reasoning(other) do
     invalid_reasoning(
-      "Invalid :reasoning: expected nil, one of #{inspect(@reasoning_efforts)}, or %{effort: ..., display: ...}, got #{Sanitize.inspect_bounded(other)}"
+      "Invalid :reasoning: expected nil, one of #{inspect(@reasoning_efforts)}, " <>
+        "or %{effort: ..., display: ...}, got #{Sanitize.inspect_bounded(other)}"
     )
   end
 

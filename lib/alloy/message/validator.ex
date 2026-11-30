@@ -28,8 +28,7 @@ defmodule Alloy.Message.Validator do
   def validate_callback_messages(name, msgs) when is_list(msgs) do
     cond do
       not Enum.all?(msgs, &valid_message?/1) ->
-        {:error,
-         "#{name} callback returned invalid messages: expected a list of Alloy.Message structs, got #{Sanitize.shape_summary(msgs)}"}
+        {:error, invalid_messages_error(name, msgs)}
 
       Transcript.validate(msgs) != :ok ->
         {:error, "#{name} callback returned messages with invalid tool pairing"}
@@ -39,9 +38,11 @@ defmodule Alloy.Message.Validator do
     end
   end
 
-  def validate_callback_messages(name, other) do
-    {:error,
-     "#{name} callback returned invalid messages: expected a list of Alloy.Message structs, got #{Sanitize.shape_summary(other)}"}
+  def validate_callback_messages(name, other), do: {:error, invalid_messages_error(name, other)}
+
+  defp invalid_messages_error(name, value) do
+    "#{name} callback returned invalid messages: " <>
+      "expected a list of Alloy.Message structs, got #{Sanitize.shape_summary(value)}"
   end
 
   # Returns `true` when `message` is a well-formed `Alloy.Message` struct with
@@ -63,22 +64,21 @@ defmodule Alloy.Message.Validator do
   # matching one of Alloy's supported block schemas.
   @spec valid_block?(term()) :: boolean()
   def valid_block?(block) when is_map(block) and not is_struct(block) do
-    json_compatible?(block) and
-      case Map.get(block, :type) do
-        "text" -> valid_text?(block)
-        "thinking" -> valid_thinking?(block)
-        "redacted_thinking" -> valid_utf8?(Map.get(block, :data))
-        "tool_use" -> valid_tool_use?(block)
-        "tool_result" -> valid_tool_result?(block)
-        "image" -> valid_image?(block)
-        "audio" -> valid_media?(block)
-        "video" -> valid_media?(block)
-        "document" -> valid_document?(block)
-        _other -> false
-      end
+    json_compatible?(block) and valid_typed_block?(Map.get(block, :type), block)
   end
 
   def valid_block?(_other), do: false
+
+  defp valid_typed_block?("text", block), do: valid_text?(block)
+  defp valid_typed_block?("thinking", block), do: valid_thinking?(block)
+  defp valid_typed_block?("redacted_thinking", block), do: valid_utf8?(Map.get(block, :data))
+  defp valid_typed_block?("tool_use", block), do: valid_tool_use?(block)
+  defp valid_typed_block?("tool_result", block), do: valid_tool_result?(block)
+  defp valid_typed_block?("image", block), do: valid_image?(block)
+  defp valid_typed_block?("audio", block), do: valid_media?(block)
+  defp valid_typed_block?("video", block), do: valid_media?(block)
+  defp valid_typed_block?("document", block), do: valid_document?(block)
+  defp valid_typed_block?(_type, _block), do: false
 
   defp valid_text?(block) do
     valid_utf8?(Map.get(block, :text)) and

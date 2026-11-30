@@ -365,28 +365,34 @@ defmodule Alloy.Tool.Executor.Batch do
 
     on_update = fn
       chunk when is_binary(chunk) and byte_size(chunk) > 0 ->
-        if :atomics.add_get(inflight, 1, 1) <= @max_inflight_tool_updates do
-          send(
-            call_alias,
-            {:alloy_tool_update, call_alias, call_id, call_name, start_seq, chunk}
-          )
-        else
-          :atomics.sub(inflight, 1, 1)
-
-          if :atomics.compare_exchange(inflight, 2, 0, 1) == :ok do
-            Logger.warning(
-              "[Alloy.Tool.Executor] Tool #{call_name} (#{call_id}) dropped :tool_update chunks after reaching #{@max_inflight_tool_updates} in-flight updates; further drops for this call suppressed."
-            )
-          end
-        end
-
-        :ok
+        dispatch_tool_update(inflight, call_alias, call_id, call_name, start_seq, chunk)
 
       _other ->
         :ok
     end
 
     {%{run | context: Map.put(run.context, :on_tool_update, on_update)}, call_alias, inflight}
+  end
+
+  defp dispatch_tool_update(inflight, call_alias, call_id, call_name, start_seq, chunk) do
+    if :atomics.add_get(inflight, 1, 1) <= @max_inflight_tool_updates do
+      send(call_alias, {:alloy_tool_update, call_alias, call_id, call_name, start_seq, chunk})
+    else
+      :atomics.sub(inflight, 1, 1)
+      maybe_log_dropped_tool_update(inflight, call_name, call_id)
+    end
+
+    :ok
+  end
+
+  defp maybe_log_dropped_tool_update(inflight, call_name, call_id) do
+    if :atomics.compare_exchange(inflight, 2, 0, 1) == :ok do
+      Logger.warning(
+        "[Alloy.Tool.Executor] Tool #{call_name} (#{call_id}) dropped :tool_update chunks " <>
+          "after reaching #{@max_inflight_tool_updates} in-flight updates; " <>
+          "further drops for this call suppressed."
+      )
+    end
   end
 
   defp drain_call_updates(nil, _start_seq, _run), do: :ok

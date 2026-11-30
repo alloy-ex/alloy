@@ -2,16 +2,16 @@ defmodule Alloy.ToolTest.MinimalTool do
   @moduledoc false
   @behaviour Alloy.Tool
 
-  @impl true
+  @impl Alloy.Tool
   def name, do: "minimal_tool"
 
-  @impl true
+  @impl Alloy.Tool
   def description, do: "A tool with only required callbacks"
 
-  @impl true
+  @impl Alloy.Tool
   def input_schema, do: %{type: "object", properties: %{}, required: []}
 
-  @impl true
+  @impl Alloy.Tool
   def execute(_input, _context), do: {:ok, "done"}
 end
 
@@ -19,22 +19,22 @@ defmodule Alloy.ToolTest.AnnotatedTool do
   @moduledoc false
   @behaviour Alloy.Tool
 
-  @impl true
+  @impl Alloy.Tool
   def name, do: "annotated_tool"
 
-  @impl true
+  @impl Alloy.Tool
   def description, do: "A tool with optional callbacks implemented"
 
-  @impl true
+  @impl Alloy.Tool
   def input_schema, do: %{type: "object", properties: %{}, required: []}
 
-  @impl true
+  @impl Alloy.Tool
   def execute(_input, _context), do: {:ok, "done"}
 
-  @impl true
+  @impl Alloy.Tool
   def allowed_callers, do: [:human, :code_execution]
 
-  @impl true
+  @impl Alloy.Tool
   def result_type, do: :structured
 end
 

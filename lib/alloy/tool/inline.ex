@@ -97,6 +97,12 @@ defmodule Alloy.Tool.Inline do
   @doc false
   @spec validate!(t()) :: t()
   def validate!(%__MODULE__{} = tool) do
+    validate_core_fields!(tool)
+    validate_option_fields!(tool)
+    tool
+  end
+
+  defp validate_core_fields!(tool) do
     unless is_binary(tool.name) and tool.name != "" do
       raise ArgumentError,
             "inline tool :name must be a non-empty string. Got: #{inspect(tool.name)}"
@@ -119,7 +125,9 @@ defmodule Alloy.Tool.Inline do
             "inline tool #{inspect(tool.name)} :execute must be a 2-arity function " <>
               "(input, context). Got: #{inspect(tool.execute)}"
     end
+  end
 
+  defp validate_option_fields!(tool) do
     unless is_boolean(tool.strict) do
       raise ArgumentError,
             "inline tool #{inspect(tool.name)} :strict must be a boolean. " <>
@@ -143,8 +151,6 @@ defmodule Alloy.Tool.Inline do
             "inline tool #{inspect(tool.name)} :native_types must be a map of " <>
               "atom keys to type strings. Got: #{inspect(tool.native_types)}"
     end
-
-    tool
   end
 
   defp native_types?(types) when is_map(types),

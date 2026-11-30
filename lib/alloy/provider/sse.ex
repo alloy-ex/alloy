@@ -69,20 +69,24 @@ defmodule Alloy.Provider.SSE do
   def req_stream_handler(initial_acc, handle_event) do
     fn {:data, chunk}, {req, resp} ->
       if Map.get(resp, :status, 200) == 200 do
-        acc =
-          resp.private
-          |> Map.get(:sse_acc, initial_acc)
-          |> apply_chunk(chunk, handle_event)
-
-        resp = put_in(resp.private[:sse_acc], acc)
-
-        if match?(%{sse_handler_error: %Error{}}, acc),
-          do: {:halt, {req, resp}},
-          else: {:cont, {req, resp}}
+        handle_ok_chunk(chunk, req, resp, initial_acc, handle_event)
       else
         append_error_chunk(chunk, req, resp)
       end
     end
+  end
+
+  defp handle_ok_chunk(chunk, req, resp, initial_acc, handle_event) do
+    acc =
+      resp.private
+      |> Map.get(:sse_acc, initial_acc)
+      |> apply_chunk(chunk, handle_event)
+
+    resp = put_in(resp.private[:sse_acc], acc)
+
+    if match?(%{sse_handler_error: %Error{}}, acc),
+      do: {:halt, {req, resp}},
+      else: {:cont, {req, resp}}
   end
 
   @doc false

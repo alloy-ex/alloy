@@ -13,10 +13,10 @@ defmodule Alloy.Recipes.SubAgentTest do
   defmodule Delegate do
     @behaviour Alloy.Tool
 
-    @impl true
+    @impl Alloy.Tool
     def name, do: "delegate"
 
-    @impl true
+    @impl Alloy.Tool
     def description do
       "Delegate a self-contained task to a focused sub-agent. " <>
         "The sub-agent has read-only file access and returns its final " <>
@@ -24,7 +24,7 @@ defmodule Alloy.Recipes.SubAgentTest do
         "sub-agent cannot see this conversation."
     end
 
-    @impl true
+    @impl Alloy.Tool
     def input_schema do
       %{
         type: "object",
@@ -40,10 +40,10 @@ defmodule Alloy.Recipes.SubAgentTest do
 
     # Sub-agents are independent — let the executor fan them out in
     # parallel when the model requests several delegations in one turn.
-    @impl true
+    @impl Alloy.Tool
     def concurrent?, do: true
 
-    @impl true
+    @impl Alloy.Tool
     def execute(%{"task" => task}, context) do
       case Alloy.run(task,
              provider: Map.fetch!(context, :delegate_provider),
