@@ -9,13 +9,13 @@ defmodule Alloy.Agent.Turn do
   """
 
   alias Alloy.Agent.State
+  alias Alloy.Agent.Turn.{Output, Telemetry, Tools}
   alias Alloy.Cancel
   alias Alloy.Events
   alias Alloy.Internal.{Deadline, Sanitize}
   alias Alloy.{Message, Middleware, OutputSchema, Provider, Usage}
   alias Alloy.Message.Validator
   alias Alloy.Provider.{Error, Retry}
-  alias Alloy.Tool.{Executor, Validation}
 
   require Logger
 
@@ -85,26 +85,7 @@ defmodule Alloy.Agent.Turn do
         run_metadata: %{}
     }
 
-    run_span(state.config.provider_config[:model], fn -> loop(state, opts) end)
-  end
-
-  # :telemetry.span/3 accepts extra stop measurements only from telemetry 1.3,
-  # and the run stop event has always carried :duration_ms, so both run and
-  # turn spans are emitted with the same start/stop/exception shape and
-  # argument-stripped stacktraces.
-  defp run_span(model, fun) do
-    started = System.monotonic_time(:millisecond)
-    duration_ms = fn -> %{duration_ms: System.monotonic_time(:millisecond) - started} end
-
-    %State{} =
-      emit_span(
-        [:alloy, :run],
-        %{system_time: System.system_time()},
-        %{model: model},
-        duration_ms,
-        fn final_state -> %{status: final_state.status, turns: final_state.turn} end,
-        fun
-      )
+    Telemetry.run_span(state.config.provider_config[:model], fn -> loop(state, opts) end)
   end
 
   defp loop(%State{turn: turn, config: config} = state, opts) do
@@ -135,7 +116,7 @@ defmodule Alloy.Agent.Turn do
       try do
         Events.emit(opts, turn, {:turn_start, %{turn: turn}})
 
-        turn_span(turn, fn ->
+        Telemetry.turn_span(turn, fn ->
           case check_run_interrupt(state) do
             {:halt, _} = halted ->
               halted
@@ -186,7 +167,7 @@ defmodule Alloy.Agent.Turn do
       {:turn_end,
        %{
          turn: turn,
-         status: step_status(step),
+         status: Telemetry.step_status(step),
          stop_reason: turn_stop_reason,
          usage: Usage.diff(step_state.usage, usage_before)
        }}
@@ -241,57 +222,6 @@ defmodule Alloy.Agent.Turn do
 
   defp recheck_post_span_deadline(step), do: step
 
-  defp turn_span(turn, fun) do
-    start_mono = System.monotonic_time()
-
-    native_duration = fn ->
-      stop_mono = System.monotonic_time()
-      %{duration: stop_mono - start_mono, monotonic_time: stop_mono}
-    end
-
-    emit_span(
-      [:alloy, :turn],
-      %{monotonic_time: start_mono, system_time: System.system_time()},
-      %{turn: turn},
-      native_duration,
-      fn step -> %{status: step_status(step)} end,
-      fun
-    )
-  end
-
-  defp emit_span(prefix, start_measurements, base_meta, end_measurements_fn, stop_meta_fn, fun) do
-    span_ctx = make_ref()
-    base_meta = Map.put(base_meta, :telemetry_span_context, span_ctx)
-
-    :telemetry.execute(prefix ++ [:start], start_measurements, base_meta)
-
-    try do
-      result = fun.()
-
-      :telemetry.execute(
-        prefix ++ [:stop],
-        end_measurements_fn.(),
-        Map.merge(base_meta, stop_meta_fn.(result))
-      )
-
-      result
-    catch
-      kind, reason ->
-        exception_meta =
-          Map.merge(base_meta, %{
-            kind: kind,
-            reason: reason,
-            stacktrace: Sanitize.stacktrace(__STACKTRACE__)
-          })
-
-        :telemetry.execute(prefix ++ [:exception], end_measurements_fn.(), exception_meta)
-        :erlang.raise(kind, reason, __STACKTRACE__)
-    end
-  end
-
-  defp step_status({:continue, %State{}}), do: :running
-  defp step_status({:halt, %State{status: status}}), do: status
-
   defp complete(%State{} = state, opts, overflow_retried?) do
     # On turn 0, preflight tool validation (optional dependency + local-ref/schema
     # check) before :before_completion so compaction cannot spend a summary request
@@ -299,8 +229,8 @@ defmodule Alloy.Agent.Turn do
     # :before_completion so middleware that swaps tools does not thrash the cache.
     {pre_key, schemas, state} =
       if state.turn == 0 and not overflow_retried? do
-        {prepared, updated} = prepare_tool_schemas(state)
-        {tool_schema_key(updated), prepared, updated}
+        {prepared, updated} = Tools.prepare_tool_schemas(state)
+        {Tools.tool_schema_key(updated), prepared, updated}
       else
         {nil, nil, state}
       end
@@ -309,8 +239,8 @@ defmodule Alloy.Agent.Turn do
          :ok <- check_cancelled(state),
          :ok <- check_deadline(state) do
       record_turn_progress(opts, nil, state.usage)
-      {schemas, state} = refresh_tool_schemas(state, pre_key, schemas)
-      post_key = tool_schema_key(state)
+      {schemas, state} = Tools.refresh_tool_schemas(state, pre_key, schemas)
+      post_key = Tools.tool_schema_key(state)
 
       {result, attributed_messages, emitted?} = request(state, opts)
       state = %{state | messages: attributed_messages}
@@ -328,7 +258,7 @@ defmodule Alloy.Agent.Turn do
           record_turn_progress(opts, next_state.stop_reason, next_state.usage)
 
           if Cancel.cancelled?(next_state.config.cancel_token) do
-            {:halt, cancel_after_response(next_state, new_msgs)}
+            {:halt, Tools.cancel_after_response(next_state, new_msgs)}
           else
             continue_after(next_state, stop_reason, new_msgs, {post_key, schemas}, opts)
           end
@@ -349,7 +279,7 @@ defmodule Alloy.Agent.Turn do
 
   defp request(%State{} = state, opts) do
     provider = state.config.provider
-    provider_config = build_provider_config(state)
+    provider_config = Output.build_provider_config(state)
     provider_event_turn = state.turn + 1
 
     streaming? = Keyword.get(opts, :streaming, false) && Retry.supports_streaming?(provider)
@@ -403,7 +333,7 @@ defmodule Alloy.Agent.Turn do
   end
 
   defp continue_after(state, :tool_use, new_msgs, prepared_schemas, opts) do
-    case extract_tool_calls(new_msgs) do
+    case Tools.extract_tool_calls(new_msgs) do
       # Only server-executed tools ran: there is nothing for the client to
       # answer, and an empty tool-results message is rejected by every API.
       [] -> finish(state, new_msgs)
@@ -418,7 +348,7 @@ defmodule Alloy.Agent.Turn do
     do: {:continue, state}
 
   defp continue_after(state, :max_tokens, new_msgs, _prepared_schemas, _opts) do
-    case extract_tool_calls(new_msgs) do
+    case Tools.extract_tool_calls(new_msgs) do
       [] ->
         finish(state, new_msgs)
 
@@ -454,18 +384,9 @@ defmodule Alloy.Agent.Turn do
       State.cancel(accounted)
     else
       accounted
-      |> maybe_record_refusal_output_error(reason)
+      |> Output.maybe_record_refusal_output_error(reason)
       |> fail(reason)
     end
-  end
-
-  defp maybe_record_refusal_output_error(%State{config: %{output_schema: nil}} = state, _reason),
-    do: state
-
-  defp maybe_record_refusal_output_error(state, reason) do
-    State.merge_run_metadata(state, %{
-      output_error: %{kind: :refusal, message: reason, decoded: nil}
-    })
   end
 
   # Answers every unanswered tool call with an error so the transcript stays
@@ -474,7 +395,7 @@ defmodule Alloy.Agent.Turn do
     reason = if is_struct(failure, Error), do: Exception.message(failure), else: failure
 
     state
-    |> answer_tool_calls(calls, [], reason)
+    |> Tools.answer_tool_calls(calls, [], reason)
     |> fail(failure)
   end
 
@@ -544,15 +465,15 @@ defmodule Alloy.Agent.Turn do
   defp recover_from_overflow(reason, state, opts) do
     case run_middleware(:on_context_overflow, state) do
       {:halt, %State{status: :cancelled} = cancelled} ->
-        overflow_event(state, false)
+        Telemetry.overflow_event(state, false)
         {:halt, cancelled}
 
       {:halt, halted} ->
-        overflow_event(state, false)
+        Telemetry.overflow_event(state, false)
         {:halt, State.put_provider_error(halted, reason)}
 
       {:continue, %State{messages: messages} = unchanged} when messages == state.messages ->
-        overflow_event(state, false)
+        Telemetry.overflow_event(state, false)
 
         if Cancel.cancelled?(unchanged.config.cancel_token),
           do: {:halt, State.cancel(unchanged)},
@@ -560,11 +481,11 @@ defmodule Alloy.Agent.Turn do
 
       {:continue, shrunk} ->
         if Cancel.cancelled?(shrunk.config.cancel_token) do
-          overflow_event(state, false)
+          Telemetry.overflow_event(state, false)
           {:halt, State.cancel(shrunk)}
         else
           Logger.info("[Turn] Prompt too long — history shrunk by middleware, retrying")
-          overflow_event(state, true)
+          Telemetry.overflow_event(state, true)
 
           case complete(shrunk, opts, true) do
             {:halt, %State{status: status} = failed}
@@ -578,18 +499,10 @@ defmodule Alloy.Agent.Turn do
     end
   end
 
-  defp overflow_event(%State{turn: turn}, retry?) do
-    :telemetry.execute(
-      [:alloy, :turn, :prompt_too_long_recovery],
-      %{},
-      %{turn: turn + 1, retry: retry?}
-    )
-  end
-
   defp handle_tool_use(%State{} = state, tool_calls, prepared_schemas, opts) do
     cond do
       Cancel.cancelled?(state.config.cancel_token) ->
-        {:halt, cancel_tool_calls(state, tool_calls)}
+        {:halt, Tools.cancel_tool_calls(state, tool_calls)}
 
       Deadline.expired?(state.run_deadline) ->
         {:halt, abandon_tool_calls(state, tool_calls, timeout_error(state))}
@@ -598,14 +511,14 @@ defmodule Alloy.Agent.Turn do
         case run_middleware(:after_tool_request, state) do
           {:continue, state} ->
             if Cancel.cancelled?(state.config.cancel_token),
-              do: {:halt, cancel_tool_calls(state, tool_calls)},
+              do: {:halt, Tools.cancel_tool_calls(state, tool_calls)},
               else: execute_tools(state, tool_calls, prepared_schemas, opts)
 
           {:halt, %State{status: :cancelled} = cancelled} ->
-            {:halt, cancel_tool_calls(cancelled, tool_calls)}
+            {:halt, Tools.cancel_tool_calls(cancelled, tool_calls)}
 
           {:halt, state} ->
-            {:halt, answer_tool_calls(state, tool_calls, [])}
+            {:halt, Tools.answer_tool_calls(state, tool_calls, [])}
         end
     end
   end
@@ -613,18 +526,18 @@ defmodule Alloy.Agent.Turn do
   defp execute_tools(%State{} = state, tool_calls, {prev_key, prev_schemas}, opts) do
     # Refresh against the effective tool set only if :after_tool_request
     # middleware changed tools or validation mode.
-    {schemas, state} = refresh_tool_schemas(state, prev_key, prev_schemas)
+    {schemas, state} = Tools.refresh_tool_schemas(state, prev_key, prev_schemas)
 
-    case run_executor(tool_calls, state, schemas, opts) do
+    case Tools.run_executor(tool_calls, state, schemas, opts) do
       {:halted, reason} ->
         if Cancel.cancelled?(state.config.cancel_token),
-          do: {:halt, cancel_tool_calls(state, tool_calls)},
-          else: {:halt, state |> halt(reason) |> answer_tool_calls(tool_calls, [])}
+          do: {:halt, Tools.cancel_tool_calls(state, tool_calls)},
+          else: {:halt, state |> halt(reason) |> Tools.answer_tool_calls(tool_calls, [])}
 
       {:steering_error, result_blocks, tool_call_meta, reason} ->
         failed =
           state
-          |> answer_tool_calls(tool_calls, result_blocks)
+          |> Tools.answer_tool_calls(tool_calls, result_blocks)
           |> State.append_tool_calls(tool_call_meta)
           |> fail(reason)
 
@@ -632,7 +545,7 @@ defmodule Alloy.Agent.Turn do
 
       {:deadline_expired, result_blocks, tool_call_meta} ->
         state
-        |> answer_tool_calls(tool_calls, result_blocks)
+        |> Tools.answer_tool_calls(tool_calls, result_blocks)
         |> State.append_tool_calls(tool_call_meta)
         |> finish_tool_round(:deadline_expired)
 
@@ -640,7 +553,7 @@ defmodule Alloy.Agent.Turn do
         steered? = steering_msgs != []
 
         state
-        |> answer_tool_calls(tool_calls, result_blocks)
+        |> Tools.answer_tool_calls(tool_calls, result_blocks)
         |> State.append_tool_calls(tool_call_meta)
         |> then(&if(steered?, do: State.append_messages(&1, steering_msgs), else: &1))
         |> finish_tool_round({:ok, tool_call_meta, steered?})
@@ -664,150 +577,16 @@ defmodule Alloy.Agent.Turn do
   defp finalize_tool_round_outcome(state, {:ok, tool_call_meta, false}),
     do: maybe_finish_after_tool({:continue, state}, tool_call_meta)
 
-  defp tool_schema_key(%State{tool_fns: tool_fns, config: %{tool_validation: mode}}),
-    do: {tool_fns, mode}
-
-  defp refresh_tool_schemas(state, prev_key, prev_schemas) do
-    if tool_schema_key(state) == prev_key do
-      {prev_schemas, state}
-    else
-      prepare_tool_schemas(state)
-    end
-  end
-
-  defp prepare_tool_schemas(state) do
-    {schemas, cache} =
-      Validation.prepare(state.tool_fns, state.config.tool_validation, state.tool_schema_cache)
-
-    {schemas, %{state | tool_schema_cache: cache}}
-  end
-
   defp maybe_finish_after_tool({:continue, state} = next, calls) do
-    calls = Enum.take(state.tool_calls, -length(calls))
-    selected = Enum.find(calls, &(&1.name == state.config.stop_after_tool and is_nil(&1.error)))
+    case Tools.select_final_tool(state, calls) do
+      {:ok, final_tool} ->
+        state
+        |> State.merge_run_metadata(%{final_tool: final_tool})
+        |> finish([])
 
-    with %{} <- selected,
-         false <- until_tool_pending?(state),
-         %{content: content} = block <- final_tool_block(state, selected.id),
-         false <- Map.get(block, :is_error, false) do
-      final_tool =
-        selected |> Map.take([:id, :name, :structured_data]) |> Map.put(:content, content)
-
-      state = State.merge_run_metadata(state, %{final_tool: final_tool})
-      finish(state, [])
-    else
-      _ -> next
+      :none ->
+        next
     end
-  end
-
-  # Search trailing user messages since this round's assistant tool call so an
-  # :after_tool_execution hook that appends a user note doesn't hide the result,
-  # while stopping at the assistant message prevents matching an earlier round
-  # that reused the same tool_use_id.
-  defp final_tool_block(state, id) do
-    state.messages
-    |> Enum.reverse()
-    |> Enum.take_while(&(&1.role == :user))
-    |> Enum.find_value(fn
-      %Message{content: blocks} when is_list(blocks) ->
-        Enum.find(blocks, &(&1[:type] == "tool_result" and &1[:tool_use_id] == id))
-
-      _message ->
-        nil
-    end)
-  end
-
-  defp run_executor(calls, state, schemas, opts) do
-    poll_steering =
-      if is_function(state.config.steering, 1) do
-        fn steering_state ->
-          Validator.poll_callback(:steering, state.config.steering, steering_state)
-        end
-      end
-
-    executor_opts =
-      opts
-      |> Keyword.take([:event_seq_ref, :event_correlation_id, :event_subscriber?])
-      |> Keyword.merge(
-        on_event: &Events.emit(opts, state.turn, &1),
-        event_turn: state.turn,
-        tool_schemas: schemas,
-        run_deadline: state.run_deadline,
-        cancel_token: state.config.cancel_token,
-        poll_steering: poll_steering
-      )
-
-    case Executor.execute_all_for_turn(calls, state.tool_fns, state, executor_opts) do
-      {:ok, %Message{content: blocks}, tool_call_meta, steering_msgs} ->
-        {:ok, blocks, tool_call_meta, steering_msgs}
-
-      {:deadline_expired, %Message{content: blocks}, tool_call_meta} ->
-        {:deadline_expired, blocks, tool_call_meta}
-
-      {:steering_error, %Message{content: blocks}, tool_call_meta, reason} ->
-        {:steering_error, blocks, tool_call_meta, reason}
-
-      {:halted, _reason} = halted ->
-        halted
-    end
-  end
-
-  # Appends one tool_result per call, in call order. A call without a result
-  # (the loop halted, failed, or cancelled before it ran) is answered with an
-  # error, because every API rejects a tool_use left unanswered and the
-  # transcript must stay usable for the next request. Tool-call IDs are unique
-  # per turn, so id-keyed lookup is safe.
-  defp answer_tool_calls(%State{} = state, tool_calls, result_blocks, fallback_reason \\ nil) do
-    by_id = Map.new(result_blocks, &{&1.tool_use_id, &1})
-    reason = if is_nil(fallback_reason), do: state.error, else: fallback_reason
-
-    results =
-      Enum.map(tool_calls, fn %{id: id} ->
-        Map.get_lazy(by_id, id, fn ->
-          Message.tool_result_block(id, "Not executed: #{reason}", true)
-        end)
-      end)
-
-    State.append_messages(state, Message.tool_results(results))
-  end
-
-  defp build_provider_config(%State{config: config, provider_state: provider_state}) do
-    config.provider_config
-    |> Map.put(:system_prompt, config.system_prompt)
-    |> Map.put(:provider_state, provider_state)
-    |> maybe_enable_code_execution(config.provider, config.code_execution)
-    |> maybe_put_output_schema(config.output_schema)
-    |> maybe_put_reasoning(config.reasoning)
-  end
-
-  defp maybe_put_reasoning(provider_config, nil), do: provider_config
-
-  defp maybe_put_reasoning(provider_config, reasoning) do
-    Map.put_new(provider_config, :reasoning, reasoning)
-  end
-
-  # Top-level :code_execution enables Anthropic-compatible server code execution
-  # while excluding Gemini (whose :code_execution opt is configured explicitly in
-  # provider config to avoid silently changing Gemini runs).
-  defp maybe_enable_code_execution(provider_config, Alloy.Provider.Gemini, _flag),
-    do: provider_config
-
-  defp maybe_enable_code_execution(provider_config, _provider, true),
-    do: Map.put(provider_config, :code_execution, true)
-
-  defp maybe_enable_code_execution(provider_config, _provider, false), do: provider_config
-
-  defp maybe_put_output_schema(provider_config, nil),
-    do: Map.delete(provider_config, :output_schema)
-
-  defp maybe_put_output_schema(provider_config, %OutputSchema{} = spec),
-    do: Map.put(provider_config, :output_schema, spec)
-
-  defp maybe_put_output_schema(provider_config, raw),
-    do: Map.put(provider_config, :output_schema, OutputSchema.normalize!(raw))
-
-  defp extract_tool_calls(messages) do
-    Enum.flat_map(messages, &Message.tool_calls/1)
   end
 
   defp prompt_too_long?(%Error{kind: kind}), do: kind == :context_overflow
@@ -821,12 +600,12 @@ defmodule Alloy.Agent.Turn do
   # deadline, and max_turns before starting it.
   defp finish(state, new_msgs) do
     cond do
-      structured_output_refusal?(state, new_msgs) ->
+      Output.structured_output_refusal?(state, new_msgs) ->
         message = "The model refused to produce structured output"
         error = %{kind: :refusal, message: message, decoded: nil}
         {:halt, state |> State.merge_run_metadata(%{output_error: error}) |> fail(message)}
 
-      until_tool_pending?(state) ->
+      Tools.until_tool_pending?(state) ->
         reminder =
           Message.user(
             "Continue. You must call the #{state.config.until_tool} tool before finishing."
@@ -847,7 +626,7 @@ defmodule Alloy.Agent.Turn do
          new_msgs
        )
        when is_function(follow_up, 1) and not is_map_key(state.run_metadata, :final_tool) do
-    if refusal_response?(new_msgs) do
+    if Output.refusal_response?(new_msgs) do
       complete_run(state, new_msgs)
     else
       poll_follow_up(state, follow_up, new_msgs)
@@ -875,12 +654,8 @@ defmodule Alloy.Agent.Turn do
     end
   end
 
-  defp refusal_response?(new_msgs) do
-    new_msgs |> last_assistant_message() |> refusal_message?()
-  end
-
   defp complete_run(state, new_msgs) do
-    case decode_structured_output(state, new_msgs) do
+    case Output.decode_structured_output(state, new_msgs) do
       {:ok, state} ->
         case run_middleware(:after_completion, state) do
           {:continue, state} ->
@@ -897,94 +672,10 @@ defmodule Alloy.Agent.Turn do
     end
   end
 
-  defp structured_output_refusal?(%State{config: %{output_schema: nil}}, _new_msgs), do: false
-  defp structured_output_refusal?(%State{run_metadata: %{final_tool: _}}, _new_msgs), do: false
-  defp structured_output_refusal?(_state, new_msgs), do: refusal_response?(new_msgs)
-
-  defp decode_structured_output(%State{config: %{output_schema: nil}} = state, _new_msgs),
-    do: {:ok, state}
-
-  defp decode_structured_output(%State{run_metadata: %{final_tool: _}} = state, _new_msgs),
-    do: {:ok, state}
-
-  defp decode_structured_output(%State{config: %{output_schema: spec}} = state, new_msgs) do
-    text = new_msgs |> last_assistant_message() |> raw_assistant_text()
-    handle_decoded_output(state, OutputSchema.decode_and_validate(text, spec))
-  end
-
-  defp handle_decoded_output(state, {:error, %{kind: :invalid_schema, message: message} = error}) do
-    {:error, State.merge_run_metadata(state, %{output_error: error}), message}
-  end
-
-  defp handle_decoded_output(%State{stop_reason: :max_tokens} = state, result) do
-    {detail, decoded} =
-      case result do
-        {:ok, value} -> {"", value}
-        {:error, %{message: reason, decoded: value}} -> {" (#{reason})", value}
-      end
-
-    message = "Structured output was truncated at :max_tokens#{detail}"
-    error = %{kind: :truncated, message: message, decoded: decoded}
-    {:error, State.merge_run_metadata(state, %{output_error: error}), message}
-  end
-
-  defp handle_decoded_output(state, {:ok, decoded}) do
-    {:ok, State.merge_run_metadata(state, %{output: decoded})}
-  end
-
-  defp handle_decoded_output(state, {:error, %{message: message} = error}) do
-    {:error, State.merge_run_metadata(state, %{output_error: error}), message}
-  end
-
-  defp last_assistant_message(messages) do
-    case List.last(messages) do
-      %Message{role: :assistant} = msg -> msg
-      _ -> nil
-    end
-  end
-
-  defp refusal_message?(%Message{content: blocks}) when is_list(blocks) do
-    Enum.any?(blocks, &match?(%{refusal: true}, &1))
-  end
-
-  defp refusal_message?(_other), do: false
-
-  # Join text blocks with "" (not "\n" like Message.text/1) so JSON strings
-  # split across multiple text blocks (e.g. Gemini thought-signature chunks)
-  # do not gain an illegal raw newline inside a JSON string literal. Returns
-  # nil when the final assistant message has no text content so decode reports
-  # :missing_text instead of "unexpected end of input".
-  defp raw_assistant_text(nil), do: nil
-  defp raw_assistant_text(%Message{content: ""}), do: nil
-  defp raw_assistant_text(%Message{content: content}) when is_binary(content), do: content
-
-  defp raw_assistant_text(%Message{content: blocks}) when is_list(blocks) do
-    joined =
-      Enum.map_join(blocks, "", fn
-        %{type: "text", text: text} when is_binary(text) -> text
-        _other -> ""
-      end)
-
-    if joined == "", do: nil, else: joined
-  end
-
   defp check_cancelled(state) do
     if Cancel.cancelled?(state.config.cancel_token),
       do: {:halt, State.cancel(state)},
       else: :ok
-  end
-
-  defp cancel_after_response(state, new_msgs) do
-    case extract_tool_calls(new_msgs) do
-      [] -> State.cancel(state)
-      calls -> cancel_tool_calls(state, calls)
-    end
-  end
-
-  defp cancel_tool_calls(state, calls) do
-    state
-    |> answer_tool_calls(calls, [], "Cancelled")
-    |> State.cancel()
   end
 
   defp check_deadline(state) do
@@ -998,13 +689,5 @@ defmodule Alloy.Agent.Turn do
       kind: :timeout,
       message: "Agent run timed out after #{state.config.timeout_ms}ms"
     }
-  end
-
-  defp until_tool_pending?(%State{config: %{until_tool: nil}}), do: false
-
-  # Only a successful call counts: a failed, blocked or unknown call means the
-  # model has not produced the required output yet.
-  defp until_tool_pending?(%State{config: %{until_tool: name}, tool_calls: calls}) do
-    not Enum.any?(calls, fn call -> call[:name] == name and is_nil(call[:error]) end)
   end
 end

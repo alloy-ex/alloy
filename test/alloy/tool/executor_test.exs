@@ -165,7 +165,7 @@ defmodule Alloy.Tool.ExecutorTest do
 
       assert log =~ "Tool crasher crashed: boom!"
       assert log =~ "CrashingTool.execute/2"
-      assert log =~ "lib/alloy/tool/executor.ex"
+      assert log =~ "lib/alloy/tool/executor/runner.ex"
     end
 
     test "does not leak input or context secrets on FunctionClauseError in logs, tool_calls, or telemetry" do
@@ -309,7 +309,7 @@ defmodule Alloy.Tool.ExecutorTest do
                         %{tool_name: "crasher", error: error}}
 
         assert error =~ "boom!"
-        assert error =~ "lib/alloy/tool/executor.ex"
+        assert error =~ "lib/alloy/tool/executor/runner.ex"
       after
         :telemetry.detach(stop_handler_id)
       end

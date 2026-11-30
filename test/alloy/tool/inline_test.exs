@@ -195,7 +195,7 @@ defmodule Alloy.Tool.InlineTest do
 
       assert [%{name: "get_weather", error: error}] = result.tool_calls
       assert error =~ "boom"
-      assert error =~ "lib/alloy/tool/executor.ex"
+      assert error =~ "lib/alloy/tool/executor/runner.ex"
     end
 
     test "structured 3-tuple results carry structured data" do
