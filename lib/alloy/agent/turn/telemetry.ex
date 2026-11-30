@@ -12,7 +12,7 @@ defmodule Alloy.Agent.Turn.Telemetry do
 
   @type step :: {:continue, State.t()} | {:halt, State.t()}
 
-  @spec run_span(String.t() | nil, (-> State.t())) :: State.t()
+  @spec run_span(term(), (-> State.t())) :: State.t()
   def run_span(model, fun) do
     started = System.monotonic_time(:millisecond)
     duration_ms = fn -> %{duration_ms: System.monotonic_time(:millisecond) - started} end

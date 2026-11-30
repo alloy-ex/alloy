@@ -1586,7 +1586,7 @@ defmodule Alloy.ReasoningAndEventsTest do
                           provider_extra}
                    )
 
-          assert_received {:tel_td, %{event: :text_delta, turn: 1}}
+          assert [%{event: :text_delta, turn: 1}] = drain_tagged(:tel_td)
         after
           :telemetry.detach(tel_id)
         end
@@ -1876,7 +1876,7 @@ defmodule Alloy.ReasoningAndEventsTest do
         assert [%{type: "tool_use", id: "call_1", name: "echo", input: %{"x" => 1}}] = msg.content
         deltas = tool_deltas(:dedup_ev)
         assert Enum.all?(deltas, &(&1.id == "call_1" and &1.name == "echo"))
-        assert Jason.decode!(Enum.map_join(deltas, & &1.arguments_delta)) == %{"x" => 1}
+        assert Enum.map_join(deltas, & &1.arguments_delta) == ~s({"x":1})
       end
 
       # 3. Contradictory item_id / output_index delta across two calls is suppressed
