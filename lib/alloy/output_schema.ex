@@ -15,7 +15,7 @@ defmodule Alloy.OutputSchema do
     also drop raw `extra_body` `output_config`, `text`, `response_format`, and
     Gemini schema/thinking containers). `:name` (default `"alloy_output"`) and
     `:strict` (default `true`) apply to OpenAI, xAI, and OpenAICompat and are
-    ignored on Anthropic, Gemini, and Codex. OpenAI/xAI strict mode requires
+    ignored on Anthropic and Gemini. OpenAI/xAI strict mode requires
     every property in `"required"` and `"additionalProperties" => false` on
     every object (pass `%{schema: schema, strict: false}` to opt out).
   - **Provider compatibility:** Gemini models prior to Gemini 3 and some
@@ -47,7 +47,8 @@ defmodule Alloy.OutputSchema do
     or whitespace-only text, and schema violations fail terminally with
     `{:error, result}` (`status: :error`, `output: nil`, and machine-readable
     `result.metadata.run.output_error` with
-    `%{kind: :invalid_json | :schema_mismatch | :invalid_schema | :truncated | :refusal | :missing_text, message: String.t(), decoded: term() | nil}`).
+    `%{kind: :invalid_json | :schema_mismatch | :invalid_schema | :truncated | :refusal | :missing_text,`
+    `message: String.t(), decoded: term() | nil}`).
     Runtime schema/configuration errors (such as missing `:ex_json_schema`
     `:decode_json` for `contentMediaType: "application/json"` or invalid local
     references) report `kind: :invalid_schema` with `decoded: nil` so host
@@ -159,29 +160,32 @@ defmodule Alloy.OutputSchema do
          decoded: nil
        }}
     else
-      case Jason.decode(text) do
-        {:ok, decoded} ->
-          case validate_decoded(decoded, schema, resolution) do
-            {:ok, value} ->
-              {:ok, value}
-
-            {:error, :invalid_schema, message} ->
-              {:error, %{kind: :invalid_schema, message: message, decoded: nil}}
-
-            {:error, message} ->
-              {:error, %{kind: :schema_mismatch, message: message, decoded: decoded}}
-          end
-
-        {:error, reason} ->
-          {:error,
-           %{
-             kind: :invalid_json,
-             message: "Structured output is not valid JSON: #{Exception.message(reason)}",
-             decoded: nil
-           }}
-      end
+      decode_json_and_validate(text, schema, resolution)
     end
   end
+
+  defp decode_json_and_validate(text, schema, resolution) do
+    case Jason.decode(text) do
+      {:ok, decoded} ->
+        format_validation_outcome(validate_decoded(decoded, schema, resolution), decoded)
+
+      {:error, reason} ->
+        {:error,
+         %{
+           kind: :invalid_json,
+           message: "Structured output is not valid JSON: #{Exception.message(reason)}",
+           decoded: nil
+         }}
+    end
+  end
+
+  defp format_validation_outcome({:ok, value}, _decoded), do: {:ok, value}
+
+  defp format_validation_outcome({:error, :invalid_schema, message}, _decoded),
+    do: {:error, %{kind: :invalid_schema, message: message, decoded: nil}}
+
+  defp format_validation_outcome({:error, message}, decoded),
+    do: {:error, %{kind: :schema_mismatch, message: message, decoded: decoded}}
 
   # ── Normalization ────────────────────────────────────────────────────────
 

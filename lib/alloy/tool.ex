@@ -42,17 +42,16 @@ defmodule Alloy.Tool do
 
   ## Path Security
 
-  Set `:allowed_paths` in the agent context to restrict file access:
+  Set `:allowed_paths` in the agent context when building custom file tools:
 
       Alloy.run("Read the config",
         context: %{allowed_paths: ["/home/user/project"]},
-        tools: [Alloy.Tool.Core.Read]
+        tools: [MyApp.Tools.ReadFile]
       )
 
   When configured, `resolve_path/2` follows symlinks and returns
   `{:error, reason}` for paths whose real location is outside the allowed
-  directories. The built-in read, write and edit tools use it; it does
-  not restrict the bash tool.
+  directories.
 
   ## Example
 
@@ -104,10 +103,11 @@ defmodule Alloy.Tool do
   Context is a map that may contain:
   - `:working_directory` - base path for file operations
   - `:allowed_paths` - list of allowed directory prefixes for file access
-  - `:on_tool_update` - injected 1-arity callback `(String.t() -> :ok)` when
-    running inside `Alloy.Tool.Executor`; call via `Map.get(context, :on_tool_update)`
-    so tools remain callable directly outside the executor to emit incremental
-    `:tool_update` events marshalled onto the caller process
+  - `:on_tool_update` - optional 1-arity callback `(String.t() -> :ok)` injected
+    by `Alloy.Tool.Executor` only when an `:on_event` subscriber is active; guard
+    with `if is_function(cb = context[:on_tool_update], 1), do: cb.(chunk)` so
+    tools work without `:on_event` and in direct unit tests while emitting
+    incremental `:tool_update` events marshalled onto the caller process when subscribed
   - any custom keys added by middleware
 
   Returns `{:ok, string}` or `{:error, string}` for text-only results.

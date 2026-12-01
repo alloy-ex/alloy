@@ -56,7 +56,7 @@ defmodule MyApp.Tools.Delegate do
   def execute(%{"task" => task}, context) do
     case Alloy.run(task,
            provider: Map.fetch!(context, :delegate_provider),
-           tools: [Alloy.Tool.Core.Read],
+           tools: [MyApp.Tools.ReadFile],
            max_turns: 8,
            timeout_ms: 60_000
          ) do
@@ -79,7 +79,7 @@ faster model than the parent's:
 {:ok, result} =
   Alloy.run("Compare the error handling in lib/foo.ex and lib/bar.ex",
     provider: {Alloy.Provider.Anthropic, api_key: key, model: "claude-opus-5-5"},
-    tools: [MyApp.Tools.Delegate, Alloy.Tool.Core.Read],
+    tools: [MyApp.Tools.Delegate, MyApp.Tools.ReadFile],
     context: %{
       delegate_provider:
         {Alloy.Provider.Anthropic, api_key: key, model: "claude-haiku-5-5"}
@@ -90,8 +90,9 @@ faster model than the parent's:
 ## Design notes
 
 **Give the sub-agent a narrower toolset than the parent.** The example grants
-only `Read`. A sub-agent with `Bash` or `Write` multiplies your blast radius;
-delegation should reduce capability, not forward it.
+only a read-only tool (`MyApp.Tools.ReadFile`). A sub-agent with write or shell
+tools multiplies your blast radius; delegation should reduce capability, not
+forward it.
 
 **Cap everything explicitly.** The child run knows nothing about its parent —
 parent budget, deadline, and correlation IDs do **not** propagate. Treat

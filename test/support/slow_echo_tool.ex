@@ -2,13 +2,13 @@ defmodule Alloy.Test.SlowEchoTool do
   @moduledoc false
   @behaviour Alloy.Tool
 
-  @impl true
+  @impl Alloy.Tool
   def name, do: "slow_echo"
 
-  @impl true
+  @impl Alloy.Tool
   def description, do: "Echoes input back after sleeping"
 
-  @impl true
+  @impl Alloy.Tool
   def input_schema do
     %{
       type: "object",
@@ -20,7 +20,7 @@ defmodule Alloy.Test.SlowEchoTool do
     }
   end
 
-  @impl true
+  @impl Alloy.Tool
   def execute(%{"text" => text} = input, _context) do
     sleep_ms = Map.get(input, "sleep_ms", 0)
     if sleep_ms > 0, do: Process.sleep(sleep_ms)

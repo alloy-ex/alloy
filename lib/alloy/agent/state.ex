@@ -144,51 +144,63 @@ defmodule Alloy.Agent.State do
   end
 
   defp prepare_config(config, opts) do
-    config =
-      case Keyword.fetch(opts, :provider) do
-        {:ok, provider} -> Config.with_provider(config, provider)
-        :error -> config
-      end
+    config = maybe_apply_provider(config, opts)
+    prompt = fetch_system_prompt!(config, opts)
+    output_schema = fetch_output_schema!(config, opts)
+    {reasoning, provider_config} = fetch_reasoning!(config, opts)
 
-    config = %{config | tools: Keyword.get(opts, :tools, config.tools)}
+    %{
+      config
+      | tools: Keyword.get(opts, :tools, config.tools),
+        system_prompt: prompt,
+        output_schema: output_schema,
+        reasoning: reasoning,
+        provider_config: provider_config
+    }
+  end
+
+  defp maybe_apply_provider(config, opts) do
+    case Keyword.fetch(opts, :provider) do
+      {:ok, provider} -> Config.with_provider(config, provider)
+      :error -> config
+    end
+  end
+
+  defp fetch_system_prompt!(config, opts) do
     prompt = Keyword.get(opts, :system_prompt, config.system_prompt)
 
     unless is_nil(prompt) or is_binary(prompt),
       do: raise(ArgumentError, "system_prompt must be a string or nil")
 
-    output_schema =
-      case Keyword.fetch(opts, :output_schema) do
-        {:ok, spec} -> OutputSchema.normalize!(spec)
-        :error -> config.output_schema
-      end
+    prompt
+  end
 
-    {reasoning, provider_config} =
-      case Keyword.fetch(opts, :reasoning) do
-        {:ok, spec} ->
-          normalized = Alloy.Provider.normalize_reasoning!(spec)
+  defp fetch_output_schema!(config, opts) do
+    case Keyword.fetch(opts, :output_schema) do
+      {:ok, spec} -> OutputSchema.normalize!(spec)
+      :error -> config.output_schema
+    end
+  end
 
-          # When middleware explicitly updates :reasoning without setting a
-          # provider-specific :reasoning in the same call, clear any earlier
-          # provider-level :reasoning so the new setting takes effect.
-          updated_provider_config =
-            if Keyword.has_key?(opts, :provider) and
-                 Map.has_key?(config.provider_config, :reasoning),
-               do: config.provider_config,
-               else: Map.delete(config.provider_config, :reasoning)
+  defp fetch_reasoning!(config, opts) do
+    case Keyword.fetch(opts, :reasoning) do
+      {:ok, spec} ->
+        normalized = Alloy.Provider.normalize_reasoning!(spec)
 
-          {normalized, updated_provider_config}
+        # When middleware explicitly updates :reasoning without setting a
+        # provider-specific :reasoning in the same call, clear any earlier
+        # provider-level :reasoning so the new setting takes effect.
+        updated_provider_config =
+          if Keyword.has_key?(opts, :provider) and
+               Map.has_key?(config.provider_config, :reasoning),
+             do: config.provider_config,
+             else: Map.delete(config.provider_config, :reasoning)
 
-        :error ->
-          {config.reasoning, config.provider_config}
-      end
+        {normalized, updated_provider_config}
 
-    %{
-      config
-      | system_prompt: prompt,
-        output_schema: output_schema,
-        reasoning: reasoning,
-        provider_config: provider_config
-    }
+      :error ->
+        {config.reasoning, config.provider_config}
+    end
   end
 
   defp prepared_provider_state(state, config) do

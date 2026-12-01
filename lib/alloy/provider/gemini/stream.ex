@@ -119,14 +119,7 @@ defmodule Alloy.Provider.Gemini.Stream do
        when is_map(candidate) do
     case acc.extract_blocks.(candidate) do
       {:ok, blocks} ->
-        tool_call_count =
-          if Map.get(candidate, "finishReason") in acc.error_finish_reasons do
-            acc.tool_call_count
-          else
-            Enum.reduce(blocks, acc.tool_call_count, fn block, tc_idx ->
-              emit_stream_block_event(block, tc_idx, acc.on_chunk, acc.on_event)
-            end)
-          end
+        tool_call_count = emit_candidate_blocks(acc, candidate, blocks)
 
         candidate_updates =
           candidate
@@ -171,6 +164,16 @@ defmodule Alloy.Provider.Gemini.Stream do
   end
 
   defp handle_stream_chunk(acc, %{} = chunk), do: merge_response_fields(acc, chunk)
+
+  defp emit_candidate_blocks(acc, candidate, blocks) do
+    if Map.get(candidate, "finishReason") in acc.error_finish_reasons do
+      acc.tool_call_count
+    else
+      Enum.reduce(blocks, acc.tool_call_count, fn block, tc_idx ->
+        emit_stream_block_event(block, tc_idx, acc.on_chunk, acc.on_event)
+      end)
+    end
+  end
 
   # Usage counts are running totals: a later chunk's count replaces the
   # earlier one, and a count it leaves out keeps its last value.

@@ -400,10 +400,18 @@ defmodule Alloy.MiddlewareTest do
           TestProvider.text_response("Done")
         ])
 
+      bash_tool =
+        Alloy.Tool.inline(
+          name: "bash",
+          description: "Run a shell command",
+          input_schema: %{type: "object", properties: %{command: %{type: "string"}}},
+          execute: fn _, _ -> {:ok, "ok"} end
+        )
+
       {:ok, result} =
         Alloy.run("Run bash",
           provider: {Alloy.Provider.Test, agent_pid: provider_pid},
-          tools: [Alloy.Tool.Core.Bash],
+          tools: [bash_tool],
           middleware: [BlockBashMiddleware]
         )
 

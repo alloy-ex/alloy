@@ -140,7 +140,8 @@ defmodule Alloy.Context.Compactor.Summary do
   - Preserve exact file paths, function names, tool names, error messages, and user preferences.
   - Preserve evidence chains and clearly mark when a conclusion depends on a specific source or tool result.
   - Only include information supported by the provided conversation and previous summary.
-  - Keep the summary concise but decision-complete enough for the next model to continue without rereading the discarded messages.
+  - Keep the summary concise but decision-complete enough for the next model to continue
+    without rereading the discarded messages.
   """
 
   # Default system prompt used when requesting a handoff summary.
@@ -359,17 +360,21 @@ defmodule Alloy.Context.Compactor.Summary do
         if cleaned == %{}, do: Map.delete(map, key), else: Map.put(map, key, cleaned)
 
       gen_cfg when is_list(gen_cfg) ->
-        if Keyword.keyword?(gen_cfg) do
-          cleaned =
-            Enum.reject(gen_cfg, fn {k, _v} -> k in @summary_stripped_generation_config_keys end)
-
-          if cleaned == [], do: Map.delete(map, key), else: Map.put(map, key, cleaned)
-        else
-          map
-        end
+        sanitize_keyword_generation_config(map, key, gen_cfg)
 
       _other ->
         map
+    end
+  end
+
+  defp sanitize_keyword_generation_config(map, key, gen_cfg) do
+    if Keyword.keyword?(gen_cfg) do
+      cleaned =
+        Enum.reject(gen_cfg, fn {k, _v} -> k in @summary_stripped_generation_config_keys end)
+
+      if cleaned == [], do: Map.delete(map, key), else: Map.put(map, key, cleaned)
+    else
+      map
     end
   end
 

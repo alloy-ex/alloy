@@ -9,7 +9,7 @@ defmodule Alloy.Tool.RunToolTest do
   defmodule EditBlockHaltMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_tool_call, state) do
       call = state.config.context.current_tool_call
 

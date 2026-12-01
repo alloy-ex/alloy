@@ -156,29 +156,11 @@ defmodule Alloy.Provider.Anthropic.Stream do
        when is_integer(index) and index >= 0 and is_map(block) do
     case validate_start_block(block) do
       {:ok, normalized} ->
-        acc =
-          acc
-          |> put_in([Access.key(:content_blocks), index], normalized)
-          |> Map.update!(:input_json_buffers, &Map.delete(&1, index))
-          |> Map.update!(:open_tool_blocks, &Map.delete(&1, index))
-
-        if tool_use_block?(normalized) do
-          if normalized["type"] == "tool_use" do
-            acc.on_event.(
-              {:tool_call_delta,
-               %{
-                 id: normalized["id"],
-                 index: index,
-                 name: normalized["name"],
-                 arguments_delta: ""
-               }}
-            )
-          end
-
-          %{acc | open_tool_blocks: Map.put(acc.open_tool_blocks, index, true)}
-        else
-          acc
-        end
+        acc
+        |> put_in([Access.key(:content_blocks), index], normalized)
+        |> Map.update!(:input_json_buffers, &Map.delete(&1, index))
+        |> Map.update!(:open_tool_blocks, &Map.delete(&1, index))
+        |> maybe_track_tool_start(index, normalized)
 
       :error ->
         record_protocol_error(
@@ -367,6 +349,28 @@ defmodule Alloy.Provider.Anthropic.Stream do
   defp handle_sse_event(acc, "error", event), do: %{acc | error: Error.from_body(event)}
 
   defp handle_sse_event(acc, _event_type, _data), do: acc
+
+  defp maybe_track_tool_start(acc, index, %{"type" => "tool_use"} = block) do
+    acc.on_event.(
+      {:tool_call_delta,
+       %{
+         id: block["id"],
+         index: index,
+         name: block["name"],
+         arguments_delta: ""
+       }}
+    )
+
+    %{acc | open_tool_blocks: Map.put(acc.open_tool_blocks, index, true)}
+  end
+
+  defp maybe_track_tool_start(acc, index, block) do
+    if tool_use_block?(block) do
+      %{acc | open_tool_blocks: Map.put(acc.open_tool_blocks, index, true)}
+    else
+      acc
+    end
+  end
 
   defp validate_start_block(%{"type" => "text", "text" => text} = block) when is_binary(text),
     do: {:ok, block}

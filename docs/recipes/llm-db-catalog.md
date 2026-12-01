@@ -1,8 +1,8 @@
 # Using `llm_db` as an `Alloy.ModelCatalog`
 
-Alloy's built-in `Alloy.ModelMetadata` catalog tracks the major native-provider
-families with zero external dependencies, but any static table eventually lags
-the model release treadmill and vendor pricing changes.
+Alloy's minimal default `Alloy.ModelMetadata` catalog falls back to a
+200,000-token context window with zero hardcoded vendor model tables so core
+never lags the model release treadmill or vendor pricing changes.
 
 [`llm_db`](https://hex.pm/packages/llm_db) ships a regularly updated database
 sourced from `models.dev` with context windows, output limits, capability flags,
@@ -16,7 +16,7 @@ dependencies required.
 # mix.exs
 defp deps do
   [
-    {:alloy, "~> 0.16"},
+    {:alloy, "~> 0.17"},
     {:llm_db, "~> 2026.1"}
   ]
 end

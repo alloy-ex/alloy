@@ -11,7 +11,7 @@ defmodule Alloy.Provider.RetryTest do
   defmodule CompleteOnlyFallback do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, _config) do
       {:ok,
        %{
@@ -26,16 +26,16 @@ defmodule Alloy.Provider.RetryTest do
   defmodule FailingPrimary do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, _c), do: {:error, %Error{kind: :overloaded, message: "busy"}}
-    @impl true
+    @impl Alloy.Provider
     def stream(_m, _t, _c, _cb), do: {:error, %Error{kind: :overloaded, message: "busy"}}
   end
 
   defmodule CaptureTimeoutProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, config) do
       send(config.owner, {:timeout, Keyword.get(config.req_options, :receive_timeout)})
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("ok")], usage: %{}}}
@@ -45,7 +45,7 @@ defmodule Alloy.Provider.RetryTest do
   defmodule SlowBeforeMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_completion, state) do
       Process.sleep(250)
       state
@@ -57,7 +57,7 @@ defmodule Alloy.Provider.RetryTest do
   defmodule CaptureBudgetProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, config) do
       now = System.monotonic_time(:millisecond)
 
@@ -73,10 +73,10 @@ defmodule Alloy.Provider.RetryTest do
   defmodule CaptureStreamBudgetProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, _c), do: {:error, "unused"}
 
-    @impl true
+    @impl Alloy.Provider
     def stream(_m, _t, config, on_chunk) do
       send(
         config.owner,
@@ -126,10 +126,10 @@ defmodule Alloy.Provider.RetryTest do
   defmodule MultiChunkStreamProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, _c), do: {:error, "unused"}
 
-    @impl true
+    @impl Alloy.Provider
     def stream(_m, _t, _c, on_chunk) do
       Enum.each(["a", "b", "c", "d", "e"], on_chunk)
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("abcde")], usage: %{}}}
@@ -150,8 +150,18 @@ defmodule Alloy.Provider.RetryTest do
       end
     end
 
-    test "does not retry quota, auth, overflow or invalid requests" do
-      for kind <- [:quota, :auth, :context_overflow, :invalid_request, :unknown] do
+    test "does not retry non-retryable error kinds" do
+      for kind <- [
+            :quota,
+            :auth,
+            :context_overflow,
+            :invalid_request,
+            :protocol_error,
+            :session_uncertain,
+            :shutdown,
+            :cancelled,
+            :unknown
+          ] do
         refute Retry.retryable?(%Error{kind: kind, message: "x"})
       end
     end
@@ -711,11 +721,11 @@ defmodule Alloy.Provider.RetryTest do
       defmodule SecretChunkStreamProvider do
         @behaviour Alloy.Provider
 
-        @impl true
+        @impl Alloy.Provider
         def complete(_messages, _tools, _config),
           do: {:ok, %{stop_reason: :end_turn, messages: [], usage: %{}}}
 
-        @impl true
+        @impl Alloy.Provider
         def stream(_messages, _tools, _config, on_chunk) do
           on_chunk.("SECRET_STREAMED_DELTA_TOKEN")
 
@@ -748,7 +758,7 @@ defmodule Alloy.Provider.RetryTest do
 
         alias Alloy.Provider.Error
 
-        @impl true
+        @impl Alloy.Provider
         def complete(_messages, _tools, _config) do
           {:error, %Error{kind: :shutdown, message: "HTTP request interrupted by shutdown"}}
         end
@@ -759,7 +769,7 @@ defmodule Alloy.Provider.RetryTest do
 
         alias Alloy.Provider.Error
 
-        @impl true
+        @impl Alloy.Provider
         def complete(_messages, _tools, _config) do
           {:error,
            Error.from_response(

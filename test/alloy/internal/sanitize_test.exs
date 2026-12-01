@@ -124,7 +124,7 @@ defmodule Alloy.Internal.SanitizeTest do
     end
   end
 
-  describe "exit_summary/2 and crash_summary/4" do
+  describe "exit_summary/2" do
     test "unwraps stacktrace and OTP call-exit wrappers without leaking terms or args" do
       stack = [{MyMod, :run, 1, [file: ~c"a.ex", line: 1]}]
       fun_stack = [{&Function.identity/1, 1, [file: ~c"b.ex", line: 2]}]
@@ -170,17 +170,6 @@ defmodule Alloy.Internal.SanitizeTest do
       assert Sanitize.exit_summary(["sk-123"]) == "unexpected list"
       assert Sanitize.exit_summary("sk-123") == "unexpected binary"
       assert Sanitize.exit_summary(self()) == "unexpected term"
-
-      assert Sanitize.crash_summary(:error, :badarg, stack) == "argument error"
-
-      assert Sanitize.crash_summary(:error, {:badkey, :k, secret}, stack) ==
-               "KeyError (key :k not found)"
-
-      assert Sanitize.crash_summary(:error, :custom_err, stack) == "error: :custom_err"
-      assert Sanitize.crash_summary(:throw, :stop_now, []) == "throw: :stop_now"
-      assert Sanitize.crash_summary(:throw, secret, []) == "throw: unexpected map"
-      assert Sanitize.crash_summary(:exit, :gone, []) == "exit: :gone"
-      assert Sanitize.crash_summary(:exit, {:secret, secret}, []) == "exit: {:secret, ...}"
     end
   end
 

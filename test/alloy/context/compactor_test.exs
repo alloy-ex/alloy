@@ -11,7 +11,7 @@ defmodule Alloy.Context.CompactorTest do
   defmodule InspectSummaryConfigProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, config) do
       send(config.owner, {:summary_config, config})
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("summary")], usage: %{}}}
@@ -21,7 +21,7 @@ defmodule Alloy.Context.CompactorTest do
   defmodule FailingPrimarySummaryProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tools, _config) do
       {:error, %Error{kind: :server_error, status: 500, message: "primary down"}}
     end
@@ -30,7 +30,7 @@ defmodule Alloy.Context.CompactorTest do
   defmodule CountAfterCompaction do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_compaction, state) do
       send(state.config.context.owner, :after_compaction_fired)
       state

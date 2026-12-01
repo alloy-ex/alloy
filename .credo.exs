@@ -9,7 +9,7 @@
 # Deliberately not enabled (style preferences with no correctness payoff for
 # this codebase): AppendSingleItem (only flags request building on tiny
 # lists), UnusedVariableNames, pipe-shape checks (SinglePipe, PipeChainStart,
-# OnePipePerLine, NestedFunctionCalls), ImplTrue, MultiAlias, AliasAs,
+# OnePipePerLine, NestedFunctionCalls), MultiAlias, AliasAs,
 # VariableRebinding, ModuleDependencies, ABCSize (CyclomaticComplexity and
 # Nesting already bound function size).
 #
@@ -53,6 +53,7 @@
           {Credo.Check.Readability.AliasOrder, []},
           {Credo.Check.Readability.BlockPipe, []},
           {Credo.Check.Readability.FunctionNames, []},
+          {Credo.Check.Readability.ImplTrue, []},
           {Credo.Check.Readability.LargeNumbers, []},
           {Credo.Check.Readability.MaxLineLength, [priority: :low, max_length: 120]},
           {Credo.Check.Readability.ModuleAttributeNames, []},
@@ -84,7 +85,7 @@
           ## Refactoring opportunities
           {Credo.Check.Refactor.Apply, []},
           {Credo.Check.Refactor.CondStatements, []},
-          {Credo.Check.Refactor.CyclomaticComplexity, [max_complexity: 15]},
+          {Credo.Check.Refactor.CyclomaticComplexity, [max_complexity: 9]},
           {Credo.Check.Refactor.DoubleBooleanNegation, []},
           {Credo.Check.Refactor.FilterCount, []},
           {Credo.Check.Refactor.FilterFilter, []},
@@ -98,7 +99,7 @@
           {Credo.Check.Refactor.NegatedConditionsInUnless, []},
           {Credo.Check.Refactor.NegatedConditionsWithElse, []},
           {Credo.Check.Refactor.NegatedIsNil, []},
-          {Credo.Check.Refactor.Nesting, [max_nesting: 3]},
+          {Credo.Check.Refactor.Nesting, [max_nesting: 2]},
           {Credo.Check.Refactor.PassAsyncInTestCases, []},
           {Credo.Check.Refactor.RedundantWithClauseResult, []},
           {Credo.Check.Refactor.RejectFilter, []},
@@ -114,9 +115,8 @@
           {Credo.Check.Warning.ExpensiveEmptyEnumCheck, []},
           {Credo.Check.Warning.IExPry, []},
           {Credo.Check.Warning.IoInspect, []},
-          # Subprocesses get an explicit environment so API keys in the
-          # BEAM's environment don't leak to commands the model runs.
-          # Test helpers shell out to inspect fixtures, not to run model input.
+          # Defense-in-depth for a pure BEAM/HTTP core: prevent accidental
+          # OS subprocess calls in lib/ from inheriting ambient BEAM env vars.
           {Credo.Check.Warning.LeakyEnvironment, [files: %{excluded: ["test/"]}]},
           {Credo.Check.Warning.MapGetUnsafePass, []},
           {Credo.Check.Warning.MissedMetadataKeyInLoggerConfig, []},

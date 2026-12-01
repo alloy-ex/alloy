@@ -5,56 +5,56 @@ defmodule Alloy.Tool.RegistryTest do
 
   defmodule BasicTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "basic"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "A basic tool"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{}}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
   end
 
   defmodule AnnotatedTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "annotated"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "A tool with metadata"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{x: %{type: "string"}}}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
 
-    @impl true
+    @impl Alloy.Tool
     def allowed_callers, do: [:human, :code_execution]
 
-    @impl true
+    @impl Alloy.Tool
     def result_type, do: :structured
   end
 
   defmodule HumanOnlyTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "human_only"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "Human-only tool"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{}}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
 
-    @impl true
+    @impl Alloy.Tool
     def allowed_callers, do: [:human]
   end
 
   defmodule StrictTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "strict_tool"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "A strict tool"
-    @impl true
+    @impl Alloy.Tool
     def input_schema,
       do: %{
         type: "object",
@@ -63,54 +63,54 @@ defmodule Alloy.Tool.RegistryTest do
         additionalProperties: false
       }
 
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
-    @impl true
+    @impl Alloy.Tool
     def strict?, do: true
   end
 
   defmodule InvalidStrictTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "invalid_strict"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "A strict tool with a loose schema"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{query: %{type: "string"}}}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
-    @impl true
+    @impl Alloy.Tool
     def strict?, do: true
   end
 
   defmodule AdvancedTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "advanced"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "An advanced tool"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{query: %{type: "string"}}}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
-    @impl true
+    @impl Alloy.Tool
     def input_examples, do: [%{query: "release notes"}]
-    @impl true
+    @impl Alloy.Tool
     def defer_loading?, do: true
   end
 
   defmodule NativeTool do
     @behaviour Alloy.Tool
 
-    @impl true
+    @impl Alloy.Tool
     def name, do: "str_replace_based_edit_tool"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "Edit files"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object"}
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx), do: {:ok, "ok"}
-    @impl true
+    @impl Alloy.Tool
     def native_types, do: %{anthropic: "text_editor_20250728"}
   end
 

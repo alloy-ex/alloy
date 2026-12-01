@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-11-28
+
+Alloy 0.17 slims core down to a 100% pure BEAM/HTTP agent harness by removing
+OS subprocess providers, local coding tools, static vendor model tables, and
+the built-in memory tool contract. See
+[Upgrading to 0.17](docs/upgrading-to-0.17.md).
+
+### Breaking Changes
+
+- **Removed `Alloy.Provider.Codex`:** Removed `Alloy.Provider.Codex`, `Alloy.Provider.CodexRunner`, `Alloy.Provider.CodexSession`, and `Alloy.OSProcess`. Alloy now ships 5 pure-HTTP providers (`Anthropic`, `OpenAI`, `Gemini`, `XAI`, and `OpenAICompat`) with zero OS subprocess management.
+- **Removed built-in coding tools (`Alloy.Tool.Core.*`):** Removed `Alloy.Tool.Core.Bash`, `Alloy.Tool.Core.Bash.OutputWorker`, `Alloy.Tool.Core.Read`, `Alloy.Tool.Core.Write`, and `Alloy.Tool.Core.Edit`. `Alloy.Tool.resolve_path/2` remains in core for custom file tools.
+- **Removed `Alloy.Memory` and `:memory`:** Removed `Alloy.Memory`, `Alloy.Memory.Router`, and the top-level `:memory` option on `Alloy.run/2` / `Alloy.Agent.Config`. `Alloy.Tool` retains `native_types/0` (e.g. `%{anthropic: "memory_20250818"}`) for application-owned memory tools.
+- **Minimal `Alloy.ModelMetadata` default catalog:** Removed hardcoded vendor model/pricing/capability tables (`max_output_tokens/1`, `capabilities/1`, `pricing/1`). `Alloy.ModelMetadata.context_window/1` returns `nil` (falling back to `200_000` tokens), and `:model_metadata_overrides` uses exact matching unless `:suffix_patterns` is specified. Use `:max_tokens`, `:model_metadata_overrides`, or a custom `Alloy.ModelCatalog` (such as `llm_db`) for model-specific budgets and metadata.
+- **Retired `v0.13` removed-option guards:** Removed special-case `v0.13` error guards for `:max_budget_cents`, `:extended_thinking`, and `:auth_path`.
+- **Simplified OpenAI/xAI Responses `:tool_call_delta` streaming:** Removed internal `Alloy.Provider.OpenAI.JSONPrefix` tail synthesis and speculative delta-reconciliation conflict checks; `:tool_call_delta` forwards streamed deltas verbatim (with exact byte-prefix catch-up on `.done`/`.completed`) as a best-effort preview while authoritative decoded arguments always come from the terminal response (`:tool_start` / `result.messages`).
+
 ## [0.16.0] - 2026-11-26
 
 Alloy 0.16 brings major-lab wire parity (multimodal PDFs/documents, image URLs,

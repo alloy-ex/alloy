@@ -6,7 +6,7 @@ OpenTelemetry into its core dependencies. You can bridge them to OpenTelemetry
 startup with ~115 lines of Elixir.
 
 When `:timeout_ms` is finite or `:cancel_token` is set (including under
-`timeout_ms: :infinity`), Alloy's supervised HTTP/SSE and custom bash workers
+`timeout_ms: :infinity`), Alloy's supervised HTTP/SSE and tool workers
 automatically propagate your process's OpenTelemetry context
 (`:"$__current_otel_ctx"`), so child Finch/HTTP spans stay parented under the
 active Alloy span.
@@ -16,7 +16,7 @@ active Alloy span.
 ```elixir
 defp deps do
   [
-    {:alloy, "~> 0.16"},
+    {:alloy, "~> 0.17"},
     {:opentelemetry, "~> 1.5"},
     {:opentelemetry_api, "~> 1.4"},
     {:opentelemetry_exporter, "~> 1.8"},
@@ -146,7 +146,6 @@ defmodule MyApp.AlloyOtel do
   defp provider_name(Alloy.Provider.XAI), do: "x_ai"
   defp provider_name(Alloy.Provider.Gemini), do: "gcp.gemini"
   defp provider_name(Alloy.Provider.OpenAICompat), do: "openai_compat"
-  defp provider_name(Alloy.Provider.Codex), do: "codex"
   defp provider_name(other), do: inspect(other)
 end
 ```
@@ -154,7 +153,7 @@ end
 ## Notes
 
 - **Context propagation:** Alloy copies `:"$__current_otel_ctx"` into
-  supervised HTTP/SSE and custom bash workers, so downstream Finch/HTTP spans
+  supervised HTTP/SSE and tool workers, so downstream Finch/HTTP spans
   stay linked to your active `alloy.turn` span when your host also installs
   Finch/Req OpenTelemetry instrumentation (for example `:opentelemetry_finch`).
 - **Usage attributes:** Attach `result.usage` (`input_tokens`, `output_tokens`,
@@ -164,7 +163,7 @@ end
 - **Telemetry metadata hygiene:** Alloy's `:telemetry` metadata omits prompt
   bodies, tool arguments, and normal assistant text, and strips function
   arguments from `[:alloy, :run, :exception]` and `[:alloy, :turn, :exception]`
-  stacktraces. Raised tool and custom `:bash_executor` exceptions other than
+  stacktraces. Raised tool exceptions other than
   `RuntimeError` (capped to 500 bytes), `:badarg`, and atom-key `KeyError`
   report only their exception module, while `[:alloy, :tool, :stop]` still
   carries explicit `{:error, reason}` tool text and exception events carry raw

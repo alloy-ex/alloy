@@ -139,45 +139,7 @@ defmodule Alloy.Provider.Auth do
   defp resolve_api_key_callback(fun, _no_deadline, nil), do: invoke_api_key_callback(fun)
 
   defp invoke_api_key_callback(fun) do
-    case fun.() do
-      {:ok, key} when is_binary(key) and byte_size(key) > 0 ->
-        validate_api_key_bytes(key)
-
-      key when is_binary(key) and byte_size(key) > 0 ->
-        validate_api_key_bytes(key)
-
-      {:error, %Error{} = err} ->
-        safe_kind = if err.kind in @allowed_callback_error_kinds, do: err.kind, else: :auth
-        safe_status = if is_integer(err.status) and err.status > 0, do: err.status, else: nil
-
-        safe_retry_after =
-          if is_integer(err.retry_after_ms) and err.retry_after_ms >= 0,
-            do: err.retry_after_ms,
-            else: nil
-
-        {:error,
-         %Error{
-           kind: safe_kind,
-           status: safe_status,
-           retry_after_ms: safe_retry_after,
-           message: "Dynamic :api_key callback failed (#{safe_kind})"
-         }}
-
-      {:error, reason} ->
-        {:error,
-         %Error{
-           kind: :auth,
-           message: "Dynamic :api_key callback failed: #{Sanitize.shape_summary(reason)}"
-         }}
-
-      other ->
-        {:error,
-         %Error{
-           kind: :auth,
-           message:
-             "Dynamic :api_key callback returned invalid value: #{Sanitize.shape_summary(other)}"
-         }}
-    end
+    format_callback_result(fun.())
   rescue
     exception ->
       {:error,
@@ -192,5 +154,48 @@ defmodule Alloy.Provider.Auth do
          kind: :auth,
          message: "Dynamic :api_key callback #{kind}: #{Sanitize.exit_summary(reason, :redact)}"
        }}
+  end
+
+  defp format_callback_result({:ok, key}) when is_binary(key) and byte_size(key) > 0,
+    do: validate_api_key_bytes(key)
+
+  defp format_callback_result(key) when is_binary(key) and byte_size(key) > 0,
+    do: validate_api_key_bytes(key)
+
+  defp format_callback_result({:error, %Error{} = err}), do: sanitize_callback_error(err)
+
+  defp format_callback_result({:error, reason}) do
+    {:error,
+     %Error{
+       kind: :auth,
+       message: "Dynamic :api_key callback failed: #{Sanitize.shape_summary(reason)}"
+     }}
+  end
+
+  defp format_callback_result(other) do
+    {:error,
+     %Error{
+       kind: :auth,
+       message:
+         "Dynamic :api_key callback returned invalid value: #{Sanitize.shape_summary(other)}"
+     }}
+  end
+
+  defp sanitize_callback_error(%Error{} = err) do
+    safe_kind = if err.kind in @allowed_callback_error_kinds, do: err.kind, else: :auth
+    safe_status = if is_integer(err.status) and err.status > 0, do: err.status, else: nil
+
+    safe_retry_after =
+      if is_integer(err.retry_after_ms) and err.retry_after_ms >= 0,
+        do: err.retry_after_ms,
+        else: nil
+
+    {:error,
+     %Error{
+       kind: safe_kind,
+       status: safe_status,
+       retry_after_ms: safe_retry_after,
+       message: "Dynamic :api_key callback failed (#{safe_kind})"
+     }}
   end
 end

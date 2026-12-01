@@ -11,7 +11,7 @@ defmodule Alloy.Agent.TurnTest do
   defmodule GatedProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, %{owner: owner, reply: reply}) do
       send(owner, {:provider_started, self()})
 
@@ -24,7 +24,7 @@ defmodule Alloy.Agent.TurnTest do
   defmodule ShrinkOnceMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:on_context_overflow, state),
       do: %{state | messages: [List.last(state.messages)]}
 
@@ -34,7 +34,7 @@ defmodule Alloy.Agent.TurnTest do
   defmodule SummarySpyProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_m, _t, config) do
       send(config.owner, :provider_called)
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("summary")], usage: %{}}}
@@ -310,7 +310,7 @@ defmodule Alloy.Agent.TurnTest do
     end
   end
 
-  describe "run_loop/1 with a tool named memory and no :memory store" do
+  describe "run_loop/1 with a custom tool named memory" do
     test "runs the user's own memory tool" do
       memory_tool =
         Alloy.Tool.inline(
@@ -1909,7 +1909,7 @@ defmodule Alloy.Agent.TurnTest do
       @moduledoc false
       @behaviour Alloy.Provider
 
-      @impl true
+      @impl Alloy.Provider
       def complete(_messages, _tool_defs, config) do
         send(config[:test_pid], {:captured_timeout_config, config})
 
@@ -1921,7 +1921,7 @@ defmodule Alloy.Agent.TurnTest do
          }}
       end
 
-      @impl true
+      @impl Alloy.Provider
       def stream(_, _, _, _), do: {:error, :not_supported}
     end
 
@@ -1950,12 +1950,12 @@ defmodule Alloy.Agent.TurnTest do
     @moduledoc false
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tool_defs, _config) do
       {:error, "HTTP 500: complete not supported"}
     end
 
-    @impl true
+    @impl Alloy.Provider
     def stream(_messages, _tool_defs, _config, on_chunk) do
       on_chunk.("A")
       {:error, "HTTP 503: primary stream broke"}
@@ -1965,7 +1965,7 @@ defmodule Alloy.Agent.TurnTest do
   defmodule CapturingFallback do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(messages, _tool_defs, %{test_pid: pid}) do
       send(pid, {:fallback_sent, messages})
       {:ok, %{stop_reason: :end_turn, messages: [Message.assistant("from fallback")], usage: %{}}}
@@ -1975,21 +1975,21 @@ defmodule Alloy.Agent.TurnTest do
   describe "compaction as middleware" do
     defmodule HaltBeforeCompletion do
       @behaviour Alloy.Middleware
-      @impl true
+      @impl Alloy.Middleware
       def call(:before_completion, _state), do: {:halt, "budget reached"}
       def call(_hook, state), do: state
     end
 
     defmodule HaltOnOverflow do
       @behaviour Alloy.Middleware
-      @impl true
+      @impl Alloy.Middleware
       def call(:on_context_overflow, _state), do: {:halt, "no room left"}
       def call(_hook, state), do: state
     end
 
     defmodule ReportHooks do
       @behaviour Alloy.Middleware
-      @impl true
+      @impl Alloy.Middleware
       def call(hook, state) when hook in [:after_compaction, :on_error] do
         send(state.config.context.test_pid, {:hook, hook})
         state
@@ -2705,7 +2705,7 @@ defmodule Alloy.Agent.TurnTest do
       defmodule KeepLatestOnOverflow do
         @behaviour Alloy.Middleware
 
-        @impl true
+        @impl Alloy.Middleware
         def call(:on_context_overflow, state),
           do: %{state | messages: [List.last(state.messages)]}
 
@@ -3212,7 +3212,7 @@ defmodule Alloy.Agent.TurnTest do
       defmodule UnboundedInspectProvider do
         @behaviour Alloy.Provider
 
-        @impl true
+        @impl Alloy.Provider
         def complete(_messages, _tools, config) do
           send(config.owner, {:unbounded_config, config})
           Agent.get_and_update(config.agent_pid, fn [next | rest] -> {next, rest} end)

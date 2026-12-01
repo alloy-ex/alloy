@@ -7,10 +7,11 @@ upgrade. Model access and deployment settings still depend on your account.
 
 ## Current model families
 
-The adapters accept model IDs without a catalog allowlist. The built-in
-context catalog is separate and intentionally small. Unknown IDs currently
-use a 200,000-token fallback; use `model_metadata_overrides` or your own
-`Alloy.ModelCatalog` for a newer model's documented window.
+The adapters accept model IDs without a catalog allowlist. The default
+`Alloy.ModelMetadata` catalog does not embed a static table of vendor IDs and
+falls back to a 200,000-token window; pass `:max_tokens`,
+`:model_metadata_overrides`, or a custom `Alloy.ModelCatalog` (such as
+[`llm_db`](recipes/llm-db-catalog.md)) for per-model context windows.
 
 | Provider | Current examples | Alloy route and constraints |
 | --- | --- | --- |
@@ -19,14 +20,12 @@ use a 200,000-token fallback; use `model_metadata_overrides` or your own
 | Gemini | `gemini-3.8-flash`, `gemini-3.5-flash-lite` | `Alloy.Provider.Gemini` uses GenerateContent; `generation_config` passes native settings. `OpenAICompat` can use Google's Chat Completions endpoint. Preserve thought signatures through tool turns. 2.5 models remain served but access is restricted to prior active users. [Models](https://ai.google.dev/gemini-api/docs/models), [compatibility endpoint](https://ai.google.dev/gemini-api/docs/openai). |
 | xAI | `grok-4.7` | `Alloy.Provider.XAI` wraps the Responses adapter. The model returns encrypted reasoning even without an explicit include request; preserve those items. Its documented window is 500,000 tokens. [Models](https://docs.x.ai/developers/models). |
 | Other compatible endpoints | Your endpoint's supported model ID | `Alloy.Provider.OpenAICompat` implements Chat Completions. Compatibility is specific to the endpoint; tool calling, reasoning fields, and usage extensions are not universal. |
-| Codex CLI | A model available to your installed CLI and login | `Alloy.Provider.Codex` delegates a structured completion to `codex exec --json` (CLI 0.122.0 or later) against your `CODEX_HOME`, or `:codex_home`. It replays final text for streaming and reports usage from the CLI's `turn.completed` events. Use a dedicated home for agents so they don't share a refresh token with interactive Codex. [Noninteractive mode](https://developers.openai.com/codex/noninteractive). |
 
 Budget with the most **input** a model accepts, not its advertised window:
 OpenAI's 1,050,000-token windows include output, and the API rejects input
-above 922,000 tokens, so the built-in catalog lists 922,000 for those
-models. An override that is too large is the dangerous mistake — compaction
-then fires only after the API has started rejecting requests. For a model
-the catalog doesn't know yet:
+above 922,000 tokens. An override that is too large is the dangerous mistake —
+compaction then fires only after the API has started rejecting requests. Pass
+an explicit window via `:model_metadata_overrides` or `:model_catalog`:
 
 ```elixir
 Alloy.run("Summarize this repository",
@@ -125,9 +124,9 @@ Known limits:
   combining tool declarations with native JSON Schema output — use Gemini 3+
   (`gemini-3.8-flash`), `:until_tool` / `:stop_after_tool`, or a separate
   no-tools follow-up turn. `:name` and `:strict` (default `true`) apply to
-  OpenAI, xAI, and OpenAICompat and are ignored on Anthropic, Gemini, and
-  Codex. See `Alloy.OutputSchema` for full Gemini conflict, override, and
-  failure semantics.
+  OpenAI, xAI, and OpenAICompat and are ignored on Anthropic and Gemini. See
+  `Alloy.OutputSchema` for full Gemini conflict, override, and failure
+  semantics.
 - **`OpenAICompat`** reaches each vendor at its own `:api_url`, so
   switching vendors is a change of origin: earlier `reasoning_content` is
   sent as plain text in the assistant message, and Gemini signatures from
@@ -173,7 +172,7 @@ all MCP features, and is not eligible for zero data retention. See the
 
 ## Usage and releases
 
-Every built-in provider, including Codex, reports token counts with the same
+Every built-in provider reports token counts with the same
 meaning: `input_tokens` is uncached input, cache reads and writes are in
 `cache_read_input_tokens` and `cache_creation_input_tokens`, and
 `output_tokens` includes reasoning or thinking tokens. Total prompt tokens

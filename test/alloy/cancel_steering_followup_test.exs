@@ -4,8 +4,25 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   alias Alloy.Agent.{Config, State}
   alias Alloy.{Cancel, Message, Middleware, Result, Tool, Transcript}
   alias Alloy.Context.Compactor
-  alias Alloy.Provider.{Anthropic, Codex, Error, OpenAI, OpenAICompat}
+  alias Alloy.Provider.{Anthropic, Error, OpenAI, OpenAICompat}
   alias Alloy.Provider.Test, as: TestProvider
+
+  defmodule CustomCancelledProvider do
+    @behaviour Alloy.Provider
+
+    @impl Alloy.Provider
+    def complete(_messages, _tools, config) do
+      Cancel.cancel(config.alloy_cancel_token)
+      {:error, %Error{kind: :cancelled, message: "custom cancel guidance"}}
+    end
+
+    @impl Alloy.Provider
+    def stream(_messages, _tools, config, on_chunk) do
+      on_chunk.("partial")
+      Cancel.cancel(config.alloy_cancel_token)
+      {:error, %Error{kind: :cancelled, message: "custom stream cancel guidance"}}
+    end
+  end
 
   defmodule BlockingAdapter do
     def run(req) do
@@ -42,7 +59,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule AfterToolExecutionRecorder do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_tool_execution, state) do
       if pid = state.config.context[:test_pid], do: send(pid, :after_tool_execution_ran)
       state
@@ -74,7 +91,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule HaltAfterToolExecutionMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:after_tool_execution, _state), do: {:halt, "stop after tool"}
     def call(_hook, state), do: state
   end
@@ -82,7 +99,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelAndHaltAtHookMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if state.config.context[:cancel_at_hook] == hook do
         Cancel.cancel(state.config.cancel_token)
@@ -96,7 +113,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CustomStatusCancelledMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if state.config.context[:status_cancel_at_hook] == hook do
         %{state | status: :cancelled}
@@ -109,7 +126,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule MustNotRunMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(hook, state) do
       if pid = state.config.context[:test_pid], do: send(pid, {:second_middleware_ran, hook})
       state
@@ -119,7 +136,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelEmptySummaryProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tool_defs, config) do
       Cancel.cancel(config.cancel_token)
 
@@ -135,7 +152,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule BlockSecondToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(
           :before_tool_call,
           %{config: %{context: %{current_tool_call: %{name: "step_b"}}}} = state
@@ -212,7 +229,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule CancelDuringBeforeToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_tool_call, state) do
       Cancel.cancel(state.config.cancel_token)
 
@@ -229,7 +246,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule AlwaysBlockBeforeToolMiddleware do
     @behaviour Alloy.Middleware
 
-    @impl true
+    @impl Alloy.Middleware
     def call(:before_tool_call, state) do
       if pid = state.config.context[:test_pid], do: send(pid, :always_block_ran)
       {:block, "must not bypass policy"}
@@ -241,7 +258,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule RecordingProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(messages, _tool_defs, %{agent_pid: pid, record_pid: record_pid} = config) do
       send(record_pid, {:recorded_messages, messages})
       if config[:cancel_on_complete], do: Cancel.cancel(config.cancel_on_complete)
@@ -252,7 +269,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
   defmodule FailingThenFallbackProvider do
     @behaviour Alloy.Provider
 
-    @impl true
+    @impl Alloy.Provider
     def complete(_messages, _tool_defs, config) do
       :atomics.add(config.attempts, 1, 1)
       if config[:cancel_on_attempt], do: Cancel.cancel(config.cancel_on_attempt)
@@ -1153,173 +1170,43 @@ defmodule Alloy.CancelSteeringFollowUpTest do
       assert length(Agent.get(ov_pid, & &1)) == 1
     end
 
-    test "cancels CodexRunner subprocess cleanly, removes temp dir, and annotates resumed sessions" do
-      tmp_root =
-        Path.join(System.tmp_dir!(), "alloy-cancel-codex-#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_root)
-      on_exit(fn -> File.rm_rf(tmp_root) end)
-
-      leader_pid_file = Path.join(tmp_root, "leader.pid")
-      child_pid_file = Path.join(tmp_root, "child.pid")
-      fake_codex = Path.join(tmp_root, "fake_codex.sh")
-
-      # Spawn a descendant that ignores SIGTERM so process-group SIGKILL cleanup is exercised.
-      File.write!(
-        fake_codex,
-        """
-        #!/bin/sh
-        trap '' TERM
-        echo $$ > "#{leader_pid_file}"
-        sh -c 'trap "" TERM; sleep 30' &
-        echo $! > "#{child_pid_file}"
-        wait
-        """
-      )
-
-      File.chmod!(fake_codex, 0o755)
-
-      token = Cancel.new()
-      work_tmp = Path.join(tmp_root, "work_tmp")
-      File.mkdir_p!(work_tmp)
-
-      task =
-        Task.async(fn ->
-          Alloy.run("hi",
-            provider:
-              {Codex,
-               model: "gpt-5.4", codex_bin: fake_codex, tmp_dir: work_tmp, timeout_ms: 30_000},
-            cancel_token: token
-          )
-        end)
-
-      wait_for_pid = fn path ->
-        Enum.reduce_while(1..200, nil, fn _, _ ->
-          case File.read(path) do
-            {:ok, content} when byte_size(content) > 0 ->
-              {:halt, String.trim(content)}
-
-            _ ->
-              Process.sleep(10)
-              {:cont, nil}
-          end
-        end)
-      end
-
-      leader_pid = wait_for_pid.(leader_pid_file)
-      child_pid = wait_for_pid.(child_pid_file)
-      assert is_binary(leader_pid)
-      assert is_binary(child_pid)
-
-      Cancel.cancel(token)
-
-      assert {:error, %Result{status: :cancelled, error: :cancelled}} = Task.await(task, 3_000)
-
-      # Temp dir created by CodexRunner is cleaned up and BOTH leader & SIGTERM-ignoring child terminated.
-      assert File.ls!(work_tmp) == []
-
-      for pid_str <- [leader_pid, child_pid] do
-        alive? =
-          Enum.reduce_while(1..50, true, fn _, _ ->
-            case System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true) do
-              {_, 0} ->
-                Process.sleep(20)
-                {:cont, true}
-
-              _ ->
-                {:halt, false}
-            end
-          end)
-
-        refute alive?, "expected process #{pid_str} to be terminated after cancel"
-      end
-
-      # Verify resumed Codex session preserves kind: :cancelled with generation rotation guidance.
-      token2 = Cancel.new()
-      Cancel.cancel(token2)
-
-      workdir = Path.join(tmp_root, "repo")
-      File.mkdir_p!(workdir)
-
-      # First run succeeds via injected command_runner to obtain a resumable provider_state.
-      fake_reply =
-        Jason.encode!(%{
-          "type" => "thread.started",
-          "thread_id" => "thr_cancel_1"
-        }) <>
-          "\n" <>
-          Jason.encode!(%{
-            "type" => "turn.completed",
-            "usage" => %{"input_tokens" => 5, "output_tokens" => 2}
-          })
-
-      runner = fn _bin, args, _opts ->
-        out_idx = Enum.find_index(args, &(&1 == "--output-last-message"))
-        out_path = Enum.at(args, out_idx + 1)
-
-        File.write!(
-          out_path,
-          Jason.encode!(%{stop_reason: "end_turn", text: "ok", tool_calls: []})
-        )
-
-        {fake_reply, 0}
-      end
-
-      {:ok, first_resp} =
-        Codex.complete(
-          [Message.user("turn 1")],
-          [],
-          %{
-            model: "gpt-5.4",
-            persist_session: true,
-            workdir: workdir,
-            command_runner: runner
-          }
-        )
-
-      {:error, %Error{kind: :cancelled, message: msg}} =
-        Codex.complete(
-          [Message.user("turn 1")] ++ first_resp.messages ++ [Message.user("turn 2")],
-          [],
-          %{
-            model: "gpt-5.4",
-            persist_session: true,
-            workdir: workdir,
-            provider_state: first_resp.provider_state,
-            alloy_cancel_token: token2,
-            command_runner: runner
-          }
-        )
-
-      assert msg =~ "session_generation"
-
-      # End-to-end Alloy.run/2 preserves Codex's :session_generation guidance in result.metadata.run.provider_error.
+    test "preserves custom provider %Error{kind: :cancelled} message on run and stream when cancel_token is cancelled" do
       token_run = Cancel.new()
-
-      run_runner = fn _bin, _args, _opts ->
-        Cancel.cancel(token_run)
-        {"interrupted", 1}
-      end
 
       assert {:error,
               %Result{
                 status: :cancelled,
                 error: :cancelled,
-                metadata: %{run: %{provider_error: %Error{kind: :cancelled, message: run_msg}}}
+                metadata: %{
+                  run: %{
+                    provider_error: %Error{kind: :cancelled, message: "custom cancel guidance"}
+                  }
+                }
               }} =
-               Alloy.run("turn 2",
-                 messages: [Message.user("turn 1")] ++ first_resp.messages,
-                 provider:
-                   {Codex,
-                    model: "gpt-5.4",
-                    persist_session: true,
-                    workdir: workdir,
-                    provider_state: first_resp.provider_state,
-                    command_runner: run_runner},
+               Alloy.run("hi",
+                 provider: CustomCancelledProvider,
                  cancel_token: token_run
                )
 
-      assert run_msg =~ "session_generation"
+      token_stream = Cancel.new()
+
+      assert {:error,
+              %Result{
+                status: :cancelled,
+                error: :cancelled,
+                metadata: %{
+                  run: %{
+                    provider_error: %Error{
+                      kind: :cancelled,
+                      message: "custom stream cancel guidance"
+                    }
+                  }
+                }
+              }} =
+               Alloy.stream("hi", fn _ -> :ok end,
+                 provider: CustomCancelledProvider,
+                 cancel_token: token_stream
+               )
     end
   end
 
@@ -1860,7 +1747,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
       end
     end
 
-    test "is not polled on :max_tokens, :stop_after_tool, refusals, or pending :until_tool, and sanitizes errors" do
+    test "is not polled on :max_tokens, :stop_after_tool, refusals, or pending :until_tool" do
       parent = self()
 
       # 1. Not polled on :max_tokens
@@ -1981,8 +1868,10 @@ defmodule Alloy.CancelSteeringFollowUpTest do
 
       refute_received {:follow_up_until_turn, 1}
       assert_received {:follow_up_until_turn, 3}
+    end
 
-      # 5. Invalid returns, malformed block lists, unpaired tool blocks, and exceptions in :follow_up are sanitized
+    test "validates and sanitizes :follow_up callback returns, paired tool messages, and media blocks" do
+      # 1. Invalid returns, malformed block lists, unpaired tool blocks, and exceptions in :follow_up are sanitized
       for bad_fu <- [
             fn _ -> %{secret: "sk-fu-secret"} end,
             fn _ -> [%Message{role: :system, content: "bad role"}] end,
@@ -2094,7 +1983,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
         end
       end
 
-      # 6. Valid paired messages in :follow_up succeed and preserve Transcript.validate/1 == :ok
+      # 2. Valid paired messages in :follow_up succeed and preserve Transcript.validate/1 == :ok
       {:ok, pid_fu_pair} =
         TestProvider.start_link([
           TestProvider.text_response("turn 1"),
@@ -2126,7 +2015,7 @@ defmodule Alloy.CancelSteeringFollowUpTest do
 
       assert :ok == Transcript.validate(fu_pair_res.messages)
 
-      # 7. Valid audio and video blocks in :follow_up succeed
+      # 3. Valid audio and video blocks in :follow_up succeed
       {:ok, pid_fu_av} =
         TestProvider.start_link([
           TestProvider.text_response("turn 1"),

@@ -62,14 +62,14 @@ defmodule Alloy.Provider.XAI do
   """
   @type config :: OpenAI.config()
 
-  @impl true
+  @impl Alloy.Provider
   @spec complete([Message.t()], [Alloy.Provider.tool_def()], config()) ::
           {:ok, Alloy.Provider.completion_response()} | {:error, term()}
   def complete(messages, tool_defs, config) do
     OpenAI.complete(messages, tool_defs, with_defaults(config))
   end
 
-  @impl true
+  @impl Alloy.Provider
   @spec stream([Message.t()], [Alloy.Provider.tool_def()], config(), (String.t() -> :ok)) ::
           {:ok, Alloy.Provider.completion_response()} | {:error, term()}
   def stream(messages, tool_defs, config, on_chunk) when is_function(on_chunk, 1) do

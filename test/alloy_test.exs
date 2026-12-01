@@ -8,18 +8,18 @@ defmodule AlloyTest do
   defmodule UpperTool do
     @behaviour Alloy.Tool
 
-    @impl true
+    @impl Alloy.Tool
     def name, do: "uppercase"
 
-    @impl true
+    @impl Alloy.Tool
     def description, do: "Converts text to uppercase"
 
-    @impl true
+    @impl Alloy.Tool
     def input_schema do
       %{type: "object", properties: %{text: %{type: "string"}}, required: ["text"]}
     end
 
-    @impl true
+    @impl Alloy.Tool
     def execute(%{"text" => text}, _ctx), do: {:ok, String.upcase(text)}
   end
 
@@ -350,7 +350,7 @@ defmodule AlloyTest do
       @input_per_m 3.0
       @output_per_m 15.0
 
-      @impl true
+      @impl Alloy.Middleware
       def call(:before_completion, state) do
         limit = Map.fetch!(state.config.context, :max_budget_cents)
         usage = Alloy.Usage.estimate_cost(state.usage, @input_per_m, @output_per_m)

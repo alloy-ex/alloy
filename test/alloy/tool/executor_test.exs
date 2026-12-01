@@ -48,22 +48,22 @@ defmodule Alloy.Tool.ExecutorTest do
 
   defmodule StructuredTool do
     @behaviour Alloy.Tool
-    @impl true
+    @impl Alloy.Tool
     def name, do: "structured"
-    @impl true
+    @impl Alloy.Tool
     def description, do: "Returns structured data alongside text"
-    @impl true
+    @impl Alloy.Tool
     def input_schema, do: %{type: "object", properties: %{}}
 
-    @impl true
+    @impl Alloy.Tool
     def execute(_input, _ctx) do
       {:ok, "Found 2 agents", %{agents: [%{name: "atlas"}, %{name: "researcher"}]}}
     end
 
-    @impl true
+    @impl Alloy.Tool
     def allowed_callers, do: [:human, :code_execution]
 
-    @impl true
+    @impl Alloy.Tool
     def result_type, do: :structured
   end
 
@@ -165,7 +165,7 @@ defmodule Alloy.Tool.ExecutorTest do
 
       assert log =~ "Tool crasher crashed: boom!"
       assert log =~ "CrashingTool.execute/2"
-      assert log =~ "lib/alloy/tool/executor.ex"
+      assert log =~ "lib/alloy/tool/executor/runner.ex"
     end
 
     test "does not leak input or context secrets on FunctionClauseError in logs, tool_calls, or telemetry" do
@@ -309,7 +309,7 @@ defmodule Alloy.Tool.ExecutorTest do
                         %{tool_name: "crasher", error: error}}
 
         assert error =~ "boom!"
-        assert error =~ "lib/alloy/tool/executor.ex"
+        assert error =~ "lib/alloy/tool/executor/runner.ex"
       after
         :telemetry.detach(stop_handler_id)
       end
@@ -547,7 +547,20 @@ defmodule Alloy.Tool.ExecutorTest do
     test "reading a non-UTF-8 text file does not poison the transcript", %{tmp_dir: tmp_dir} do
       path = Path.join(tmp_dir, "latin1.txt")
       File.write!(path, <<"caf", 0xE9, "\n">>)
-      state = build_state([Alloy.Tool.Core.Read])
+
+      read_tool =
+        Alloy.Tool.inline(
+          name: "read",
+          description: "Read file",
+          input_schema: %{
+            type: "object",
+            properties: %{file_path: %{type: "string"}},
+            required: ["file_path"]
+          },
+          execute: fn %{"file_path" => p}, _ctx -> File.read(p) end
+        )
+
+      state = build_state([read_tool])
       call = %{id: "c_read", name: "read", type: "tool_use", input: %{"file_path" => path}}
 
       assert %Message{content: [block]} = Executor.execute_all([call], state.tool_fns, state)

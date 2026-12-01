@@ -234,9 +234,11 @@ defmodule Alloy.Testing do
             end)
         end)
 
+      actual_inputs = calls |> Enum.filter(&(&1.name == name)) |> Enum.map(& &1.input)
+
       assert matching != [],
              "Expected tool #{inspect(name)} to be called with input matching " <>
-               "#{inspect(expected)}, but got: #{inspect(Enum.filter(calls, &(&1.name == name)) |> Enum.map(& &1.input))}"
+               "#{inspect(expected)}, but got: #{inspect(actual_inputs)}"
     end
   end
 

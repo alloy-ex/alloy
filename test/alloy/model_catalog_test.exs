@@ -6,7 +6,7 @@ defmodule Alloy.ModelCatalogTest do
   defmodule StaticCatalog do
     @behaviour Alloy.ModelCatalog
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def context_window("my-finetune-v3"), do: 32_768
     def context_window("huge-context"), do: 5_000_000
     def context_window(_), do: nil
@@ -15,32 +15,32 @@ defmodule Alloy.ModelCatalogTest do
   defmodule CatalogWithDefault do
     @behaviour Alloy.ModelCatalog
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def context_window(_), do: nil
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def default_context_window, do: 8_192
   end
 
   defmodule FullCatalog do
     @behaviour Alloy.ModelCatalog
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def context_window("custom-pro"), do: 512_000
     def context_window(_), do: nil
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def max_output_tokens("custom-pro"), do: 32_768
     def max_output_tokens(_), do: nil
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def capabilities("custom-pro") do
       %{reasoning?: true, vision?: true, documents?: false, tools?: true}
     end
 
     def capabilities(_), do: nil
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def pricing("custom-pro") do
       %{input_per_million: 2.0, output_per_million: 8.0, cache_read_per_million: 0.2}
     end
@@ -69,19 +69,19 @@ defmodule Alloy.ModelCatalogTest do
         @llm_db_provider Keyword.fetch!(opts, :provider)
         @llm_db_catalog catalog_mod
 
-        @impl true
+        @impl Alloy.ModelCatalog
         def context_window(model),
           do: @llm_db_catalog.context_window_for(model, @llm_db_provider)
 
-        @impl true
+        @impl Alloy.ModelCatalog
         def max_output_tokens(model),
           do: @llm_db_catalog.max_output_tokens_for(model, @llm_db_provider)
 
-        @impl true
+        @impl Alloy.ModelCatalog
         def capabilities(model),
           do: @llm_db_catalog.capabilities_for(model, @llm_db_provider)
 
-        @impl true
+        @impl Alloy.ModelCatalog
         def pricing(model),
           do: @llm_db_catalog.pricing_for(model, @llm_db_provider)
       end
@@ -150,16 +150,16 @@ defmodule Alloy.ModelCatalogTest do
       }
     ]
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def context_window(model), do: context_window_for(model, nil)
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def max_output_tokens(model), do: max_output_tokens_for(model, nil)
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def capabilities(model), do: capabilities_for(model, nil)
 
-    @impl true
+    @impl Alloy.ModelCatalog
     def pricing(model), do: pricing_for(model, nil)
 
     def context_window_for(model, provider) do
@@ -210,24 +210,8 @@ defmodule Alloy.ModelCatalogTest do
 
     defp lookup(model, nil) do
       case String.split(model, ":", parts: 2) do
-        [provider_str, model_id] ->
-          Enum.find_value(@providers, fn %{id: id, models: models} ->
-            if Atom.to_string(id) == provider_str, do: Map.get(models, model_id)
-          end)
-
-        [bare_id] ->
-          matches =
-            Enum.flat_map(@providers, fn %{models: models} ->
-              case Map.fetch(models, bare_id) do
-                {:ok, entry} -> [entry]
-                :error -> []
-              end
-            end)
-
-          case matches do
-            [single] -> single
-            _none_or_ambiguous -> nil
-          end
+        [provider_str, model_id] -> lookup_provider_model(provider_str, model_id)
+        [bare_id] -> lookup_bare_model(bare_id)
       end
     end
 
@@ -235,6 +219,27 @@ defmodule Alloy.ModelCatalogTest do
       Enum.find_value(@providers, fn %{id: id, models: models} ->
         if id == provider, do: Map.get(models, model)
       end)
+    end
+
+    defp lookup_provider_model(provider_str, model_id) do
+      Enum.find_value(@providers, fn %{id: id, models: models} ->
+        if Atom.to_string(id) == provider_str, do: Map.get(models, model_id)
+      end)
+    end
+
+    defp lookup_bare_model(bare_id) do
+      matches =
+        Enum.flat_map(@providers, fn %{models: models} ->
+          case Map.fetch(models, bare_id) do
+            {:ok, entry} -> [entry]
+            :error -> []
+          end
+        end)
+
+      case matches do
+        [single] -> single
+        _none_or_ambiguous -> nil
+      end
     end
 
     defp nested_get(nil, _keys), do: nil
@@ -357,8 +362,8 @@ defmodule Alloy.ModelCatalogTest do
   end
 
   describe "Alloy.ModelMetadata as the default Alloy.ModelCatalog" do
-    test "context_window/1 matches catalog entries" do
-      assert Alloy.ModelMetadata.context_window("gpt-5") == 272_000
+    test "context_window/1 returns nil for all models" do
+      assert Alloy.ModelMetadata.context_window("gpt-5") == nil
       assert Alloy.ModelMetadata.context_window("totally-unknown") == nil
     end
 
@@ -366,9 +371,9 @@ defmodule Alloy.ModelCatalogTest do
       assert Alloy.ModelMetadata.override_window("gpt-5", %{}) == nil
       assert Alloy.ModelMetadata.override_window("gpt-5", %{"gpt-5" => 123_456}) == 123_456
 
-      # Overrides reuse built-in suffix patterns for known families
-      assert Alloy.ModelMetadata.override_window("gpt-5-2026-01-01", %{"gpt-5" => 123_456}) ==
-               123_456
+      assert Alloy.ModelMetadata.override_window("gpt-5-2026-01-01", %{
+               "gpt-5" => %{limit: 123_456, suffix_patterns: ["", ~r/^-\d{4}-\d{2}-\d{2}$/]}
+             }) == 123_456
     end
   end
 
@@ -376,12 +381,13 @@ defmodule Alloy.ModelCatalogTest do
     test "defaults to Alloy.ModelMetadata" do
       info = Alloy.ModelCatalog.info("claude-sonnet-4-6")
 
-      assert info.model == "claude-sonnet-4-6"
-      assert info.context_window == 1_000_000
-      assert info.max_output_tokens == 128_000
-      assert info.capabilities.reasoning? == true
-      assert info.capabilities.documents? == true
-      assert info.pricing.input_per_million == 3.0
+      assert info == %{
+               model: "claude-sonnet-4-6",
+               context_window: nil,
+               max_output_tokens: nil,
+               capabilities: nil,
+               pricing: nil
+             }
     end
 
     test "returns nil for unimplemented optional callbacks on minimal catalogs" do

@@ -1,7 +1,7 @@
 defmodule Alloy.MixProject do
   use Mix.Project
 
-  @version "0.16.0"
+  @version "0.17.0"
   @source_url "https://github.com/alloy-ex/alloy"
 
   def project do
@@ -98,9 +98,16 @@ defmodule Alloy.MixProject do
       main: "Alloy",
       source_url: @source_url,
       source_ref: "v#{@version}",
-      skip_undefined_reference_warnings_on: ["CHANGELOG.md"],
+      skip_undefined_reference_warnings_on: [
+        "CHANGELOG.md",
+        "docs/upgrading-to-0.17.md",
+        "docs/upgrading-to-0.16.md",
+        "docs/upgrading-to-0.14.md",
+        "docs/upgrading-to-0.13.md"
+      ],
       extras: [
         "CHANGELOG.md",
+        "docs/upgrading-to-0.17.md",
         "docs/upgrading-to-0.16.md",
         "docs/upgrading-to-0.14.md",
         "docs/upgrading-to-0.13.md",
@@ -137,7 +144,6 @@ defmodule Alloy.MixProject do
         Providers: [
           Alloy.Provider,
           Alloy.Provider.Anthropic,
-          Alloy.Provider.Codex,
           Alloy.Provider.Error,
           Alloy.Provider.Gemini,
           Alloy.Provider.OpenAI,
@@ -151,18 +157,11 @@ defmodule Alloy.MixProject do
         Tools: [
           Alloy.Tool,
           Alloy.Tool.Inline,
-          Alloy.Tool.Core.Bash,
-          Alloy.Tool.Core.Read,
-          Alloy.Tool.Core.Write,
-          Alloy.Tool.Core.Edit,
           Alloy.Tool.Executor,
           Alloy.Tool.Registry
         ],
         Context: [
           Alloy.Context.Compactor
-        ],
-        Memory: [
-          Alloy.Memory
         ],
         Middleware: [
           Alloy.Middleware
