@@ -144,6 +144,38 @@ Then just add it to `tools:`:
   )
 ```
 
+## Worked example: Floo
+
+[Floo](https://getfloo.com/docs/guides/mcp) lets agents build and run
+production web apps, with hosting, Postgres, auth, scheduled jobs, and
+storage managed through its remote MCP server. That server exposes around
+40 tools, which makes it a good fit for the one-tool gateway above: keep
+`MyApp.Tools.MCP` unchanged and point the client at Floo instead of a local
+server.
+
+```elixir
+# application.ex
+children = [
+  {Anubis.Client,
+   name: MyApp.MCPClient,
+   transport:
+     {:streamable_http,
+      base_url: "https://api.getfloo.com",
+      mcp_path: "/mcp",
+      headers: %{
+        "authorization" => "Bearer #{System.fetch_env!("FLOO_KEY")}"
+      }},
+   client_info: %{"name" => "MyApp", "version" => "1.0.0"},
+   protocol_version: "2025-06-18"}
+]
+```
+
+Set `FLOO_KEY` to your Floo API key. The gateway tool then lists Floo's
+tools in its description and dispatches calls to them, so an Alloy agent can
+deploy and manage an app without carrying every Floo tool schema in each
+request. As with any remote MCP server, consider filtering the discovered
+tools to the ones your application actually wants the model to call.
+
 ## Remote MCP without a client
 
 For remote HTTP MCP servers on Anthropic, you can also mount the server
